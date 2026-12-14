@@ -190,21 +190,21 @@ func (r *Resource) download(mediaInfo shared.MediaInfo, decodeStr string) error 
 
 func (r *Resource) runDownload(d *resourceDownload, mediaInfo shared.MediaInfo, decodeStr string) {
 	downloader := d.FileDownloader
-	var last time.Time
+	var meter speedMeter
 	downloader.onRetry = func() {
-		last = time.Time{}
+		meter = speedMeter{}
 		r.progressEventsEmit(mediaInfo, "补分片", shared.DownloadStatusRunning)
 	}
 	downloader.progressCallback = func(totalDownloaded, totalSize float64, taskID int, taskProgress float64) {
-		if time.Since(last) < 150*time.Millisecond {
+		speed, emit := meter.sample(time.Now(), totalDownloaded)
+		if !emit {
 			return
 		}
-		last = time.Now()
 		message := fmt.Sprintf("%.0f B", totalDownloaded)
 		if totalSize > 0 {
 			message = strconv.Itoa(int(totalDownloaded*100/totalSize)) + "%"
 		}
-		r.progressEventsEmit(mediaInfo, message, shared.DownloadStatusRunning)
+		r.sendProgress(mediaInfo, message, shared.DownloadStatusRunning, speed, remainingSeconds(totalDownloaded, totalSize, speed))
 	}
 	r.progressEventsEmit(mediaInfo, "0%", shared.DownloadStatusRunning)
 	err := downloader.Start()
@@ -293,17 +293,25 @@ func (r *Resource) progressEventsEmit(mediaInfo shared.MediaInfo, args ...string
 		Status = args[1]
 	}
 
+	r.sendProgress(mediaInfo, Message, Status, 0, -1)
+}
+
+func (r *Resource) sendProgress(mediaInfo shared.MediaInfo, message, status string, speed, remaining float64) {
 	if r.emitProgress != nil {
-		r.emitProgress(mediaInfo, Message, Status)
+		r.emitProgress(mediaInfo, message, status)
 		return
 	}
-	httpServerOnce.send("downloadProgress", map[string]interface{}{
+	event := map[string]interface{}{
 		"Id":       mediaInfo.Id,
-		"Status":   Status,
+		"Status":   status,
 		"SavePath": mediaInfo.SavePath,
-		"Message":  Message,
-	})
-	return
+		"Message":  message,
+	}
+	if status == shared.DownloadStatusRunning {
+		event["SpeedBps"] = speed
+		event["RemainingSec"] = remaining
+	}
+	httpServerOnce.send("downloadProgress", event)
 }
 
 func (r *Resource) decodeWxFile(fileName, decodeStr string) error {

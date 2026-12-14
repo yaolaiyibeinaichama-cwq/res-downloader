@@ -101,7 +101,12 @@ func (p *QqPlugin) readFeed(raw json.RawMessage, depth int) {
 		return
 	}
 	if desc := obj["objectDesc"]; len(desc) > 0 {
-		p.handleMedia(desc)
+		// Decode the feed's display name only; do not forward the whole contact.
+		var contact struct {
+			Nickname string `json:"nickname"`
+		}
+		_ = json.Unmarshal(obj["contact"], &contact)
+		p.handleMedia(desc, strings.TrimSpace(contact.Nickname))
 		return
 	}
 	for _, key := range []string{"resp", "data", "object", "objects", "feed", "feeds"} {

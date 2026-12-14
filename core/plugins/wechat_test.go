@@ -61,6 +61,25 @@ func TestWechatFeed(t *testing.T) {
 		t.Fatal("token changed signature")
 	}
 }
+func TestWechatDisplayMetadata(t *testing.T) {
+	p, events := fixture(true)
+	p.readFeed([]byte(`{"contact":{"nickname":" 视频作者 ","username":"private"},"objectDesc":{"media":[{"url":"https://a.finder.video.qq.com/one","videoPlayLen":61}]}}`), 0)
+	meta := receive(t, events).OtherData
+	if len(meta) != 3 || meta["wx_channels"] != "1" || meta["wx_author"] != "视频作者" || meta["wx_duration"] != "61" {
+		t.Fatal(meta)
+	}
+	p.handleMedia([]byte(`{"contact":{"nickName":"作者二"},"media":[{"url":"https://a.finder.video.qq.com/two","durationMs":"12500"}]}`), "")
+	meta = receive(t, events).OtherData
+	if meta["wx_author"] != "作者二" || meta["wx_duration"] != "12.5" {
+		t.Fatal(meta)
+	}
+	p.readFeed([]byte(`{"contact":{"username":"private"},"objectDesc":{"media":[{"url":"https://a.finder.video.qq.com/three","videoPlayLen":0,"duration":"Inf","videoDuration":-1}]}}`), 0)
+	meta = receive(t, events).OtherData
+	if len(meta) != 1 || meta["wx_channels"] != "1" {
+		t.Fatal(meta)
+	}
+}
+
 func TestWechatDetailsOnly(t *testing.T) {
 	p, events := fixture(false)
 	data := `{"data":{"object":{"objectDesc":{"media":[{"url":"https://a.finder.video.qq.com/demo"}]}}}}`

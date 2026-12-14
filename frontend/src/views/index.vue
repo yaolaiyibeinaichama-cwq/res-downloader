@@ -41,7 +41,7 @@
                 <n-icon>
                   <TrashOutline/>
                 </n-icon>
-                <p class="ml-1">{{ t("index.clear_list_tip") }}</p>
+              <p class="ml-1 max-w-xs">{{ t("index.visible_clear") }}</p>
               </div>
               <NCheckbox
                   v-model:checked="rememberChoiceTmp"
@@ -58,6 +58,7 @@
               </n-icon>
             </template>
             {{ t('index.batch_download') }}
+            <span v-if="checkedRowKeysValue.length">（{{ checkedRowKeysValue.length }}）</span>
           </NButton>
           <NButton tertiary type="info">
             <NPopover placement="bottom" trigger="hover">
@@ -104,19 +105,40 @@
           </NButton>
         </NButtonGroup>
       </NSpace>
+      <div class="list-tools flex items-center gap-3 flex-wrap mt-3 mb-1">
+        <div class="flex items-center gap-1">
+          <button v-for="item in statuses" :key="item.key" class="status-filter" :aria-pressed="statusFilter === item.key" @click="statusFilter = item.key">
+            {{ item.label }} <span class="tabular-nums opacity-75">{{ item.count }}</span>
+          </button>
+        </div>
+        <NCheckbox v-model:checked="channelsOnly">{{ t('index.channels_only') }}</NCheckbox>
+        <NInput v-model:value="descriptionSearchValue" size="small" clearable :placeholder="t('index.filter_media')" style="flex:1; min-width:160px; max-width:350px; margin-left:auto">
+          <template #prefix><NIcon :component="SearchOutline"/></template>
+        </NInput>
+        <NPopover trigger="click" placement="bottom-end">
+          <template #trigger><NButton size="small" secondary>{{ t('index.columns') }}</NButton></template>
+          <div class="flex flex-col gap-2 py-1">
+            <NCheckbox v-for="(label, key) in options" :key="key" :checked="!hidden.includes(key)" @update:checked="toggleColumn(key)">{{ t(`index.${label}`) }}</NCheckbox>
+            <NButton size="small" quaternary type="primary" @click="resetLayout">{{ t('index.reset_layout') }}</NButton>
+          </div>
+        </NPopover>
+      </div>
     </div>
     <div class="flex-1">
       <NDataTable
           class="resource-list"
           table-layout="fixed"
-          :columns="columns"
+          :key="layoutVersion"
+          :columns="visibleColumns"
+          :scroll-x="listWidth"
+          @unstable-column-resize="saveWidth"
           :data="filteredData"
           :bordered="false"
           :max-height="tableHeight"
           :row-key="rowKey"
           :virtual-scroll="true"
           :header-height="48"
-          :height-for-row="()=> 60"
+          :height-for-row="()=> 80"
           :checked-row-keys="checkedRowKeysValue"
           @update:checked-row-keys="handleCheck"
           @update:filters="updateFilters"
@@ -137,8 +159,8 @@
 </template>
 
 <script lang="ts" setup>
-import {NButton, NIcon, NImage, NInput, NSpace, NTooltip, NPopover, NGradientText} from "naive-ui"
-import {computed, h, onMounted, ref, watch} from "vue"
+import {NButton, NIcon, NImage, NInput, NSpace, NTooltip, NPopover} from "naive-ui"
+import {computed, h, onMounted, onUnmounted, ref, watch, reactive} from "vue"
 import type {appType} from "@/types/app"
 import type {DataTableRowKey, ImageRenderToolbarProps, DataTableFilterState, DataTableBaseColumn} from "naive-ui"
 import Preview from "@/components/Preview.vue"
@@ -180,15 +202,23 @@ const certUrl = computed(() => {
 })
 const data = ref<any[]>([])
 const filterClassify = ref<string[]>([])
-const filteredData = computed(() => {
+const channelsOnly = ref(localStorage.getItem('channels-only') === '1')
+watch(channelsOnly, value => localStorage.setItem('channels-only', value ? '1' : '0'))
+const statusFilter = ref('all')
+const isChannel = (row: appType.MediaInfo) => row.Classify === 'video' &&
+    (row.OtherData?.wx_channels === '1' || !!row.DecodeKey || /^https?:\/\/(?:[\w-]+\.)*finder\.video\.qq\.com(?=[:/]|$)/i.test(row.Url))
+const statusGroup = (row: appType.MediaInfo) => ['running', 'pending'].includes(row.Status) ? 'active' : row.Status
+const matchingData = computed(() => {
   let result = data.value
+  if (channelsOnly.value) result = result.filter(isChannel)
 
   if (filterClassify.value.length > 0) {
     result = result.filter(item => filterClassify.value.includes(item.Classify))
   }
 
-  if (descriptionSearchValue.value) {
-    result = result.filter(item => item.Description?.toLowerCase().includes(descriptionSearchValue.value.toLowerCase()))
+  const query = descriptionSearchValue.value.trim().toLowerCase()
+  if (query) {
+    result = result.filter(item => `${item.Description ?? ''} ${item.OtherData?.wx_author ?? ''}`.toLowerCase().includes(query))
   }
 
   if (urlSearchValue.value) {
@@ -197,6 +227,10 @@ const filteredData = computed(() => {
 
   return result
 })
+const statuses = computed(() => ['all', 'ready', 'active', 'done', 'error'].map(key => ({
+  key, label: t(`index.${key}`), count: key === 'all' ? matchingData.value.length : matchingData.value.filter(row => statusGroup(row) === key).length
+})))
+const filteredData = computed(() => statusFilter.value === 'all' ? matchingData.value : matchingData.value.filter(row => statusGroup(row) === statusFilter.value))
 
 const store = useIndexStore()
 const tableHeight = ref(800)
@@ -242,15 +276,23 @@ const urlSearchValue = ref("")
 const rememberChoice = ref(false)
 const rememberChoiceTmp = ref(false)
 
+const metrics = reactive(new Map<string, {text: string, updated: number}>())
+const expireMetrics = window.setInterval(() => {
+  for (const [id, metric] of metrics) if (Date.now() - metric.updated > 3500) metrics.delete(id)
+}, 1000)
+onUnmounted(() => clearInterval(expireMetrics))
+function clock(seconds: number) {
+  return new Date(Math.min(86399, seconds) * 1000).toISOString().slice(seconds >= 3600 ? 11 : 14, 19)
+}
+const unavailableCovers = reactive(new Set<string>())
+
 const columns = ref<any[]>([
   {
     type: "selection",
+    width: 44,
   },
   {
     title: () => {
-      if (checkedRowKeysValue.value.length > 0) {
-        return h(NGradientText, {type: "success"}, t("index.choice") + `(${checkedRowKeysValue.value.length})`)
-      }
       return h('div', {class: 'flex items-center'}, [
         t('index.domain'),
         h(NPopover, {
@@ -308,8 +350,16 @@ const columns = ref<any[]>([
   {
     title: computed(() => t("index.preview")),
     key: "Url",
-    width: 80,
+    width: 104,
     render: (row: appType.MediaInfo) => {
+      if (row.Classify === 'video' && /^https?:\/\//i.test(row.CoverUrl) && !unavailableCovers.has(row.Id)) {
+        const duration = Number(row.OtherData?.wx_duration)
+        return h('button', {type: 'button', class: 'relative block w-full h-14 overflow-hidden rounded-md bg-slate-800', title: t('index.preview'),
+          onClick: () => { previewRow.value = row; showPreviewRow.value = true }}, [
+          h('img', {src: row.CoverUrl, alt: '', loading: 'lazy', referrerpolicy: 'no-referrer', class: 'w-full h-full object-cover', onError: () => unavailableCovers.add(row.Id)}),
+          h('span', {class: 'absolute bottom-1 right-1 rounded px-1 text-xs text-white bg-black/70'}, duration > 0 ? `▶ ${clock(duration)}` : '▶')
+        ])
+      }
       if (row.Classify === "image") {
         return h("div", {
           style: "width: 100%;max-height:42px;overflow:hidden;"
@@ -355,8 +405,16 @@ const columns = ref<any[]>([
   {
     title: computed(() => t("index.status")),
     key: "Status",
-    width: 96,
+    width: 148,
     render: (row: appType.MediaInfo) => {
+      if (row.Status === 'running') {
+        const percent = /^(\d+)%$/.exec(row.SavePath)
+        return h('div', {class: 'text-xs tabular-nums'}, [
+          h('div', {class: 'flex justify-between gap-1 font-medium'}, [percent ? t('index.active') : '', h('span', {class: 'truncate', title: row.SavePath}, row.SavePath || t('index.running'))]),
+          h('div', {class: 'my-1 h-1 overflow-hidden rounded-full bg-emerald-500/20'}, [h('div', {class: 'h-full rounded-full bg-emerald-500 transition-all', style: {width: percent ? `${Math.min(100, Number(percent[1]))}%` : '0%'}})]),
+          h('div', {class: 'opacity-80 leading-4'}, metrics.get(row.Id)?.text ?? '—')
+        ])
+      }
       let status = "info"
       if (row.Status === "done" || row.Status === "running") {
         status = "success"
@@ -385,7 +443,7 @@ const columns = ref<any[]>([
           },
           {
             default: () => {
-              const label = row.Status === "running" && row.SavePath ? row.SavePath : dwStatus.value[row.Status as keyof typeof dwStatus]
+              const label = dwStatus.value[row.Status as keyof typeof dwStatus]
               return h('span', {class: 'block truncate', style: 'max-width: 64px', title: label}, label)
             }
           }
@@ -393,41 +451,20 @@ const columns = ref<any[]>([
     }
   },
   {
-    title: () => h('div', {class: 'flex items-center'}, [
-      t('index.description'),
-      h(NPopover, {
-        style: "--wails-draggable:no-drag",
-        trigger: 'click',
-        placement: 'bottom',
-        showArrow: true,
-      }, {
-        trigger: () => h(NIcon, {
-          size: "18",
-          class: `ml-1 cursor-pointer ${descriptionSearchValue.value ? "text-green-600": "text-gray-500"}`,
-          onClick: (e: MouseEvent) => e.stopPropagation()
-        }, h(SearchOutline)),
-        default: () => h('div', {class: 'p-2 w-64'}, [
-          h(NInput, {
-            value: descriptionSearchValue.value,
-            'onUpdate:value': (val: string) => descriptionSearchValue.value = val,
-            placeholder: t('index.search_description'),
-            clearable: true
-          }, {
-            prefix: () => h(NIcon, {component: SearchOutline})
-          })
-        ])
-      })
-    ]),
+    title: () => t('index.description'),
     key: "Description",
     render: (row: appType.MediaInfo) => {
-      return h(ShowOrEdit, {
+      const author = row.OtherData?.wx_author
+      const duration = Number(row.OtherData?.wx_duration)
+      const meta = [author, duration > 0 ? clock(duration) : ''].filter(Boolean).join(' · ')
+      return h('div', [meta ? h('div', {class: 'mb-0.5 text-xs truncate text-emerald-700 dark:text-emerald-400', title: meta}, meta) : null, h(ShowOrEdit, {
         key: row.Id,
         value: row.Description ?? '',
         onUpdateValue(v: string) {
           row.Description = v
           cacheData()
         }
-      })
+      })])
     }
   },
   {
@@ -436,7 +473,7 @@ const columns = ref<any[]>([
     width: 106,
     sorter: (row1: appType.MediaInfo, row2: appType.MediaInfo) => row1.Size - row2.Size,
     render(row: appType.MediaInfo, index: number) {
-      return formatSize(row.Size)
+      return row.Size > 0 ? formatSize(row.Size) : '—'
     }
   },
   {
@@ -460,7 +497,7 @@ const columns = ref<any[]>([
     key: "actions",
     width: 130,
     render(row: appType.MediaInfo, index: number) {
-      return h(Action, {key: index, row: row, index: index, onAction: dataAction})
+      return h(Action, {key: row.Id, row: row, index: index, onAction: dataAction})
     },
     title() {
       return h(ActionDesc)
@@ -468,7 +505,48 @@ const columns = ref<any[]>([
   }
 ])
 
+const options: Record<string, string> = {Domain: 'domain', Classify: 'type', Url: 'preview', Size: 'resource_size', SavePath: 'save_path'}
+const layoutVersion = ref(0)
+const hidden = ref<string[]>(['Domain', 'Classify'])
+const widths = ref<Record<string, number>>({})
+try {
+  const saved = JSON.parse(localStorage.getItem('resource-layout') || '{}')
+  if (Array.isArray(saved.hidden)) hidden.value = saved.hidden.filter((key: string) => Object.keys(options).includes(key))
+  if (saved.widths && typeof saved.widths === 'object') widths.value = saved.widths
+} catch { /* Use defaults if the previous layout cannot be read. */ }
+const minimum: Record<string, number> = {Domain: 80, Classify: 80, Url: 84, Description: 220, Status: 124, Size: 96, SavePath: 88}
+const order = ['Url','Description','Domain','Classify','Size','Status','SavePath','actions']
+const visibleColumns = computed(() => columns.value.filter(c => !hidden.value.includes(c.key)).map(c => {
+  const minWidth = minimum[c.key]
+  if (!minWidth) return c
+  const saved = widths.value[c.key]
+  const maxWidth = c.key === 'Description' ? 1600 : 520
+  const width = Number.isFinite(saved) ? Math.min(maxWidth, Math.max(minWidth, saved)) : c.width
+  return {...c, minWidth, maxWidth, width, resizable: true}
+}).sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key)))
+const listWidth = computed(() => visibleColumns.value.reduce((n,c) => n + (c.width || c.minWidth), 0))
+function saveWidth(_: number, width: number, column: DataTableBaseColumn) {
+  widths.value[column.key] = Math.round(width)
+}
+function toggleColumn(key: string) {
+  hidden.value = hidden.value.includes(key) ? hidden.value.filter(k => k !== key) : [...hidden.value, key]
+  if (key === 'Domain') urlSearchValue.value = ''
+  if (key === 'Classify') filterClassify.value = []
+}
+function resetLayout() {
+  hidden.value = ['Domain', 'Classify']
+  widths.value = {}
+  filterClassify.value = []
+  urlSearchValue.value = ''
+  layoutVersion.value++
+}
+watch([hidden, widths], () => localStorage.setItem('resource-layout', JSON.stringify({hidden: hidden.value, widths: widths.value})), {deep: true})
 const checkedRowKeysValue = ref<DataTableRowKey[]>([])
+watch(filteredData, rows => {
+  if (!checkedRowKeysValue.value.length) return
+  const visible = new Set(rows.map(row => row.Id))
+  checkedRowKeysValue.value = checkedRowKeysValue.value.filter(id => visible.has(id))
+}, {flush: 'sync'})
 const showPreviewRow = ref(false)
 const previewRow = ref<appType.MediaInfo>()
 const loading = ref(false)
@@ -648,7 +726,7 @@ const dataAction = (row: appType.MediaInfo, index: number, type: string) => {
         return
       }
       appApi.delete({sign: [row.UrlSign]}).then(() => {
-        data.value.splice(index, 1)
+        data.value = data.value.filter(item => item.Id !== row.Id)
         cacheData()
       })
       break
@@ -675,7 +753,7 @@ const handleCheck = (rowKeys: DataTableRowKey[]) => {
 }
 
 const updateFilters = (filters: DataTableFilterState, initiatorColumn: DataTableBaseColumn) => {
-  filterClassify.value = filters.Classify as string[]
+  filterClassify.value = Array.isArray(filters.Classify) ? filters.Classify as string[] : []
 }
 
 const batchDown = async () => {
@@ -771,6 +849,7 @@ function resetDownload(row: appType.MediaInfo) {
 function finishDownload(task: DownloadTask, status: 'ready' | 'done' | 'error', path = '') {
   // The HTTP response and progress event can arrive in either order.
   if (!activeDownloads.delete(task.id)) return
+  metrics.delete(task.row.Id)
   task.row.Status = status
   task.row.SavePath = path
   queueMicrotask(checkQueue)
@@ -780,7 +859,15 @@ function finishDownload(task: DownloadTask, status: 'ready' | 'done' | 'error', 
 function handleDownloadProgress(res: appType.DownloadProgress) {
   const task = activeDownloads.get(res.Id)
   if (!task) return
-  if (res.Status === 'running') task.row.SavePath = res.Message
+  if (res.Status === 'running') {
+    task.row.SavePath = res.Message
+    const speed = res.SpeedBps ?? 0
+    const eta = res.RemainingSec ?? -1
+    if (speed > 0) {
+      const text = `${formatSize(speed)}/s` + (eta >= 0 ? ` · ${t('index.remaining')} ${clock(eta)}` : '')
+      metrics.set(task.row.Id, {text, updated: Date.now()})
+    } else metrics.delete(task.row.Id)
+  }
   else if (res.Status === 'done') finishDownload(task, 'done', res.SavePath)
   else if (res.Status === 'error') finishDownload(task, 'error', res.Message)
   else if (res.Status === 'ready' && res.Message === 'cancelled') finishDownload(task, 'ready')
@@ -861,28 +948,14 @@ const close = () => {
 }
 
 const clear = async () => {
-  const newData = [] as any[]
-  const signs: string[] = []
-  if (checkedRowKeysValue.value.length > 0) {
-    data.value.forEach((item, index) => {
-      if (checkedRowKeysValue.value.includes(item.Id) && item.Status !== "pending" && item.Status !== "running") {
-        signs.push(item.UrlSign)
-      } else {
-        newData.push(item)
-      }
-    })
-    checkedRowKeysValue.value = []
-  } else {
-    data.value.forEach((item, index) => {
-      if (item.Status === "pending" || item.Status === "running") {
-        newData.push(item)
-      } else {
-        signs.push(item.UrlSign)
-      }
-    })
-  }
-  await appApi.delete({sign: signs})
-  data.value = newData
+  const selected = new Set(checkedRowKeysValue.value)
+  const targets = filteredData.value.filter(row => (!selected.size || selected.has(row.Id)) && statusGroup(row) !== 'active')
+  if (!targets.length) return
+  const result = await appApi.delete({sign: targets.map(row => row.UrlSign)})
+  if (result.code === 0) return window.$message?.error(result.message)
+  const ids = new Set(targets.map(row => row.Id))
+  data.value = data.value.filter(row => !ids.has(row.Id) || statusGroup(row) === 'active')
+  checkedRowKeysValue.value = []
   cacheData()
 }
 
@@ -909,8 +982,8 @@ const decodeWxFile = (row: appType.MediaInfo, index: number) => {
           window?.$message?.error(res.message)
           return
         }
-        data.value[index].SavePath = res.data.save_path
-        data.value[index].Status = "done"
+        row.SavePath = res.data.save_path
+        row.Status = "done"
         cacheData()
         window?.$message?.success(t("index.video_decode_success"))
       })
@@ -1007,8 +1080,13 @@ const checkLoading = () => {
 </script>
 
 <style scoped>
+.list-tools { --wails-draggable: no-drag; }
+.status-filter { padding: 5px 9px; border-radius: 6px; font-size: 13px; }
+.status-filter:hover { background: rgba(128,128,128,.1); }
+.status-filter[aria-pressed=true] { color: #07835e; background: rgba(16,185,129,.13); font-weight: 600; }
+.dark .status-filter[aria-pressed=true] { color: #4adeae; }
 .resource-list :deep(td.n-data-table-td) {
-  height: 60px;
+  height: 80px;
   padding: 8px;
 }
 </style>

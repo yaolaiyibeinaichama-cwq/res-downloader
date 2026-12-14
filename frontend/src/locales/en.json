@@ -29,6 +29,13 @@
     "about": "About"
   },
   "index": {
+    "channels_only": "Channels only",
+    "columns": "Columns",
+    "reset_layout": "Reset layout",
+    "filter_media": "Search descriptions, tags or authors",
+    "active": "Active",
+    "remaining": "ETA",
+    "visible_clear": "Remove selected records, or only visible results if none are selected. Active tasks are kept.",
     "open_grab": "Start Grabbing",
     "close_grab": "Stop Grabbing",
     "grab_type": "Grab Type",

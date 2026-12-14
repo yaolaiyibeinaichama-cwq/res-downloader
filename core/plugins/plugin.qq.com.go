@@ -6,6 +6,7 @@ import (
 	"github.com/elazarl/goproxy"
 	gonanoid "github.com/matoous/go-nanoid/v2"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -103,12 +104,12 @@ func (p *QqPlugin) handleWechatRequest(r *http.Request, ctx *goproxy.ProxyCtx) (
 		return r, p.buildEmptyResponse(r)
 	}
 
-	go p.handleMedia(body)
+	go p.handleMedia(body, "")
 
 	return r, p.buildEmptyResponse(r)
 }
 
-func (p *QqPlugin) handleMedia(body []byte) {
+func (p *QqPlugin) handleMedia(body []byte, author string) {
 	var result map[string]interface{}
 	d := json.NewDecoder(bytes.NewReader(body))
 	d.UseNumber()
@@ -162,7 +163,7 @@ func (p *QqPlugin) handleMedia(body []byte) {
 		Status:      shared.DownloadStatusReady,
 		SavePath:    "",
 		DecodeKey:   "",
-		OtherData:   map[string]string{},
+		OtherData:   map[string]string{"wx_channels": "1"},
 		Description: "",
 		ContentType: "video/mp4",
 	}
@@ -182,6 +183,23 @@ func (p *QqPlugin) handleMedia(body []byte) {
 	isVideo, _ := p.bridge.GetResType("video")
 	if res.Classify == "video" && !isVideo && !isAll {
 		return
+	}
+	if author == "" {
+		contact, _ := result["contact"].(map[string]any)
+		for _, v := range []any{contact["nickname"], contact["nickName"], result["nickname"], result["nickName"], result["authorName"]} {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				author = strings.TrimSpace(s)
+				break
+			}
+		}
+	}
+	if author != "" {
+		res.OtherData["wx_author"] = author
+	}
+	if res.Classify == "video" {
+		if seconds := wxDuration(firstMedia, result); seconds != "" {
+			res.OtherData["wx_duration"] = seconds
+		}
 	}
 
 	if urlToken, ok := firstMedia["urlToken"].(string); ok && !strings.HasSuffix(rawUrl, urlToken) {
@@ -233,6 +251,22 @@ func (p *QqPlugin) buildEmptyResponse(r *http.Request) *http.Response {
 	}
 	resp.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	return resp
+}
+
+// Preserve fractional seconds and only convert fields explicitly marked as milliseconds.
+func wxDuration(sources ...map[string]any) string {
+	for _, source := range sources {
+		for _, key := range []string{"videoPlayLen", "duration", "videoDuration", "durationMs", "videoDurationMs"} {
+			seconds, err := strconv.ParseFloat(strings.TrimSpace(wxString(source[key])), 64)
+			if strings.HasSuffix(key, "Ms") {
+				seconds /= 1000
+			}
+			if err == nil && seconds > 0 && !math.IsInf(seconds, 1) {
+				return strconv.FormatFloat(seconds, 'f', -1, 64)
+			}
+		}
+	}
+	return ""
 }
 
 func wxString(v any) string {

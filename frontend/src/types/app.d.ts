@@ -52,6 +52,8 @@ export namespace appType {
     }
 
     interface DownloadProgress {
+        SpeedBps?: number
+        RemainingSec?: number
         Id: string
         SavePath: string
         Status: string

@@ -29,6 +29,13 @@
     "about": "关于我们"
   },
   "index": {
+    "channels_only": "只看视频号",
+    "columns": "显示列",
+    "reset_layout": "恢复默认布局",
+    "filter_media": "搜索描述、话题或作者",
+    "active": "下载中",
+    "remaining": "剩余",
+    "visible_clear": "清除选中记录，未选中时仅清除当前筛选结果。下载中的任务会保留。",
     "open_grab": "开启抓取",
     "close_grab": "关闭抓取",
     "grab_type": "抓取类型",
