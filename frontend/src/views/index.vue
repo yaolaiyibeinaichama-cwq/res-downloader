@@ -151,7 +151,7 @@
       <span class="cursor-pointer px-2 py-1" @click="BrowserOpenURL('https://github.com/putyy/res-downloader/issues')">{{ t('footer.help') }}</span>
       <span class="cursor-pointer px-2 py-1" @click="BrowserOpenURL('https://github.com/putyy/res-downloader/releases')">{{ t('footer.update_log') }}</span>
     </div>
-    <Preview v-model:showModal="showPreviewRow" :previewRow="previewRow"/>
+    <Preview v-model:showModal="showPreviewRow" :previewRow="previewRow" @local-size="onLocalSize"/>
     <ShowLoading :loadingText="loadingText" :isLoading="loading"/>
     <ImportJson v-model:showModal="showImport" @submit="handleImport"/>
     <Password v-model:showModal="showPassword" @submit="handlePassword"/>
@@ -470,10 +470,16 @@ const columns = ref<any[]>([
   {
     title: computed(() => t("index.resource_size")),
     key: "Size",
-    width: 106,
+    width: 116,
+    minWidth: 116,
+    maxWidth: 116,
+    resizable: false,
     sorter: (row1: appType.MediaInfo, row2: appType.MediaInfo) => row1.Size - row2.Size,
-    render(row: appType.MediaInfo, index: number) {
-      return row.Size > 0 ? formatSize(row.Size) : '—'
+    render(row: appType.MediaInfo) {
+      if (!(row.Size > 0)) return '—'
+      const prefix = row.SizeVerified ? '' : '≈'
+      const text = prefix + formatSize(row.Size)
+      return h('span', {class: 'block truncate tabular-nums', title: `${prefix}${row.Size.toLocaleString()} B`}, text)
     }
   },
   {
@@ -512,9 +518,12 @@ const widths = ref<Record<string, number>>({})
 try {
   const saved = JSON.parse(localStorage.getItem('resource-layout') || '{}')
   if (Array.isArray(saved.hidden)) hidden.value = saved.hidden.filter((key: string) => Object.keys(options).includes(key))
-  if (saved.widths && typeof saved.widths === 'object') widths.value = saved.widths
+  if (saved.widths && typeof saved.widths === 'object') {
+    delete saved.widths.Size
+    widths.value = saved.widths
+  }
 } catch { /* Use defaults if the previous layout cannot be read. */ }
-const minimum: Record<string, number> = {Domain: 80, Classify: 80, Url: 84, Description: 220, Status: 124, Size: 96, SavePath: 88}
+const minimum: Record<string, number> = {Domain: 80, Classify: 80, Url: 84, Description: 220, Status: 124, SavePath: 88}
 const order = ['Url','Description','Domain','Classify','Size','Status','SavePath','actions']
 const visibleColumns = computed(() => columns.value.filter(c => !hidden.value.includes(c.key)).map(c => {
   const minWidth = minimum[c.key]
@@ -522,10 +531,11 @@ const visibleColumns = computed(() => columns.value.filter(c => !hidden.value.in
   const saved = widths.value[c.key]
   const maxWidth = c.key === 'Description' ? 1600 : 520
   const width = Number.isFinite(saved) ? Math.min(maxWidth, Math.max(minWidth, saved)) : c.width
-  return {...c, minWidth, maxWidth, width, resizable: true}
+  return {...c, minWidth, maxWidth, width, resizable: c.key !== 'Size'}
 }).sort((a, b) => order.indexOf(a.key) - order.indexOf(b.key)))
 const listWidth = computed(() => visibleColumns.value.reduce((n,c) => n + (c.width || c.minWidth), 0))
 function saveWidth(_: number, width: number, column: DataTableBaseColumn) {
+  if (column.key === 'Size') return
   widths.value[column.key] = Math.round(width)
 }
 function toggleColumn(key: string) {
@@ -652,6 +662,16 @@ watch(resourcesType, (n, o) => {
   localStorage.setItem("resources-type", JSON.stringify({res: resourcesType.value}))
   appApi.setType(resourcesType.value)
 })
+
+function onLocalSize(row: appType.MediaInfo, bytes: number) {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) return
+  const target = data.value.find(item => item.Id === row.Id)
+  if (!target || target.Status !== 'done' || target.SavePath !== row.SavePath) return
+  if (target.Size === bytes && target.SizeVerified) return
+  target.Size = bytes
+  target.SizeVerified = true
+  cacheData()
+}
 
 function cacheData() {
   localStorage.setItem("resources-data", JSON.stringify(data.value))
@@ -834,6 +854,7 @@ const download = (row: appType.MediaInfo) => {
   if (downloadQueue.some(duplicate) || Array.from(activeDownloads.values()).some(task => duplicate(task.row))) return
   row.Status = 'pending'
   row.SavePath = ''
+  row.SizeVerified = false
   downloadQueue.push(row)
   checkQueue()
   if (row.Status === 'pending') {
@@ -844,12 +865,14 @@ const download = (row: appType.MediaInfo) => {
 function resetDownload(row: appType.MediaInfo) {
   row.Status = 'ready'
   row.SavePath = ''
+  row.SizeVerified = false
 }
 
 function finishDownload(task: DownloadTask, status: 'ready' | 'done' | 'error', path = '') {
   // The HTTP response and progress event can arrive in either order.
   if (!activeDownloads.delete(task.id)) return
   metrics.delete(task.row.Id)
+  if (status !== 'done') task.row.SizeVerified = false
   task.row.Status = status
   task.row.SavePath = path
   queueMicrotask(checkQueue)
@@ -859,6 +882,11 @@ function finishDownload(task: DownloadTask, status: 'ready' | 'done' | 'error', 
 function handleDownloadProgress(res: appType.DownloadProgress) {
   const task = activeDownloads.get(res.Id)
   if (!task) return
+  if (res.Status === 'running' || res.Status === 'done') {
+    const bytes = res.Size ?? 0
+    task.row.SizeVerified = Number.isSafeInteger(bytes) && bytes > 0
+    if (task.row.SizeVerified) task.row.Size = bytes
+  }
   if (res.Status === 'running') {
     task.row.SavePath = res.Message
     const speed = res.SpeedBps ?? 0
@@ -984,6 +1012,7 @@ const decodeWxFile = (row: appType.MediaInfo, index: number) => {
         }
         row.SavePath = res.data.save_path
         row.Status = "done"
+        row.SizeVerified = false
         cacheData()
         window?.$message?.success(t("index.video_decode_success"))
       })
@@ -1004,6 +1033,7 @@ const handleImport = (content: string) => {
         res.Id = res.Id + Math.floor(Math.random() * 100000)
         res.SavePath = ""
         res.Status = "ready"
+        res.SizeVerified = false
         newItems.push(res)
       }
     } catch (e) {

@@ -29,6 +29,13 @@
     "about": "关于我们"
   },
   "index": {
+    "preview_local": "本地播放",
+    "preview_online": "在线播放",
+    "preview_failed": "在线预览失败或超时，请重新捕获视频或下载后播放。",
+    "preview_missing": "无法读取本地文件，请检查文件位置和当前下载目录。",
+    "preview_codec": "本地预览失败，请在文件夹中用系统播放器检查文件或编码。",
+    "retry_preview": "重试",
+    "open_location": "打开文件夹",
     "channels_only": "只看视频号",
     "columns": "显示列",
     "reset_layout": "恢复默认布局",

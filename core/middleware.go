@@ -15,6 +15,10 @@ func Middleware(next http.Handler) http.Handler {
 }
 
 func HandleApi(w http.ResponseWriter, r *http.Request) bool {
+	if r.URL.Path == "/api/playback" {
+		servePlayback(w, r)
+		return true
+	}
 	if strings.HasPrefix(r.URL.Path, "/api") {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		if r.URL.Path != "/api/preview" {

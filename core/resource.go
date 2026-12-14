@@ -151,23 +151,7 @@ func (r *Resource) download(mediaInfo shared.MediaInfo, decodeStr string) error 
 	}
 
 	if strings.Contains(rawUrl, "qq.com") {
-		if globalConfig.Quality == 1 &&
-			strings.Contains(rawUrl, "encfilekey=") &&
-			strings.Contains(rawUrl, "token=") {
-			queryParams := parsed.Query()
-			if queryParams.Has("encfilekey") && queryParams.Has("token") {
-				parsed.RawQuery = url.Values{"encfilekey": {queryParams.Get("encfilekey")}, "token": {queryParams.Get("token")}}.Encode()
-				rawUrl = parsed.String()
-			}
-		} else if globalConfig.Quality > 1 && globalConfig.Quality <= 4 && mediaInfo.OtherData["wx_file_formats"] != "" {
-			format := strings.Split(mediaInfo.OtherData["wx_file_formats"], "#")
-			qualityMap := []string{
-				format[0],
-				format[len(format)/2],
-				format[len(format)-1],
-			}
-			rawUrl += "&X-snsvideoflag=" + qualityMap[globalConfig.Quality-2]
-		}
+		rawUrl = mediaDownloadURL(mediaInfo, parsed)
 	}
 
 	headers, _ := r.parseHeaders(mediaInfo)
@@ -190,12 +174,16 @@ func (r *Resource) download(mediaInfo shared.MediaInfo, decodeStr string) error 
 
 func (r *Resource) runDownload(d *resourceDownload, mediaInfo shared.MediaInfo, decodeStr string) {
 	downloader := d.FileDownloader
+	// The captured estimate can refer to another video quality. Only report
+	// totals supplied by this transfer, then use the final file on disk.
+	mediaInfo.Size = 0
 	var meter speedMeter
 	downloader.onRetry = func() {
 		meter = speedMeter{}
 		r.progressEventsEmit(mediaInfo, "补分片", shared.DownloadStatusRunning)
 	}
 	downloader.progressCallback = func(totalDownloaded, totalSize float64, taskID int, taskProgress float64) {
+		mediaInfo.Size = max(0, totalSize)
 		speed, emit := meter.sample(time.Now(), totalDownloaded)
 		if !emit {
 			return
@@ -214,6 +202,12 @@ func (r *Resource) runDownload(d *resourceDownload, mediaInfo shared.MediaInfo, 
 		if decodeErr := r.decodeWxFile(mediaInfo.SavePath, decodeStr); decodeErr != nil {
 			err = fmt.Errorf("decryption error: %w", decodeErr)
 			_ = os.Remove(mediaInfo.SavePath)
+		}
+	}
+	if err == nil && downloader.ctx.Err() == nil {
+		mediaInfo.Size = 0
+		if stat, statErr := os.Stat(mediaInfo.SavePath); statErr == nil && stat.Mode().IsRegular() {
+			mediaInfo.Size = float64(stat.Size())
 		}
 	}
 	// 终态与同 ID 的下一次注册串行，旧任务不会再发进度。
@@ -306,6 +300,7 @@ func (r *Resource) sendProgress(mediaInfo shared.MediaInfo, message, status stri
 		"Status":   status,
 		"SavePath": mediaInfo.SavePath,
 		"Message":  message,
+		"Size":     mediaInfo.Size,
 	}
 	if status == shared.DownloadStatusRunning {
 		event["SpeedBps"] = speed

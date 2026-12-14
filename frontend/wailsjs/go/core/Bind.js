@@ -6,8 +6,16 @@ export function AppInfo() {
   return window['go']['core']['Bind']['AppInfo']();
 }
 
+export function ClosePlayback(arg1) {
+  return window['go']['core']['Bind']['ClosePlayback'](arg1);
+}
+
 export function Config() {
   return window['go']['core']['Bind']['Config']();
+}
+
+export function OpenPlayback(arg1, arg2) {
+  return window['go']['core']['Bind']['OpenPlayback'](arg1, arg2);
 }
 
 export function ResetApp() {

@@ -40,6 +40,7 @@ export namespace appType {
         UrlSign: string
         CoverUrl: string
         Size: number
+        SizeVerified?: boolean
         Domain: string
         Classify: string
         Suffix: string
@@ -52,6 +53,7 @@ export namespace appType {
     }
 
     interface DownloadProgress {
+        Size?: number
         SpeedBps?: number
         RemainingSec?: number
         Id: string

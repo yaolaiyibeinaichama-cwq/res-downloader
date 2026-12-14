@@ -240,6 +240,44 @@ func TestDownloadRange(t *testing.T) {
 	}
 }
 
+func TestResourceSizeUsesTransferThenDisk(t *testing.T) {
+	for _, chunked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("chunked=%v", chunked), func(t *testing.T) {
+			fd := downloadServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "HEAD" {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				if chunked {
+					w.(http.Flusher).Flush()
+				} else {
+					w.Header().Set("Content-Length", "5")
+				}
+				fmt.Fprint(w, "video")
+			})
+			fd.totalTasks = 1
+			var sizes []float64
+			resource := &Resource{emitProgress: func(m shared.MediaInfo, msg, status string) {
+				sizes = append(sizes, m.Size)
+				if status == shared.DownloadStatusDone {
+					stat, err := os.Stat(m.SavePath)
+					if err != nil || int64(m.Size) != stat.Size() {
+						t.Fatalf("size %v differs from file: %v", m.Size, err)
+					}
+				}
+			}}
+			resource.runDownload(&resourceDownload{fd, make(chan struct{})}, shared.MediaInfo{Id: "test", Size: 999}, "")
+			wantTotal := float64(5)
+			if chunked {
+				wantTotal = 0
+			}
+			if len(sizes) != 3 || sizes[0] != 0 || sizes[1] != wantTotal || sizes[2] != 5 {
+				t.Fatalf("start, transfer, done sizes = %v", sizes)
+			}
+		})
+	}
+}
+
 func TestResourceCancelAndRetrySameID(t *testing.T) {
 	started := make(chan struct{})
 	var heads atomic.Int32

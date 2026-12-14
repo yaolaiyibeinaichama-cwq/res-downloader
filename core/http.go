@@ -68,13 +68,12 @@ func (h *HttpServer) preview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Missing 'url' parameter", http.StatusBadRequest)
 		return
 	}
-	realURL, _ = url.QueryUnescape(realURL)
 	parsedURL, err := url.Parse(realURL)
 	if err != nil {
 		http.Error(w, "Invalid URL", http.StatusBadRequest)
 		return
 	}
-	request, err := http.NewRequest("GET", parsedURL.String(), nil)
+	request, err := http.NewRequestWithContext(r.Context(), "GET", parsedURL.String(), nil)
 	if err != nil {
 		http.Error(w, "Failed to fetch the resource", http.StatusInternalServerError)
 		return
@@ -101,11 +100,7 @@ func (h *HttpServer) preview(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 
-	_, err = io.Copy(w, resp.Body)
-	if err != nil {
-		http.Error(w, "Failed to serve the resource", http.StatusInternalServerError)
-	}
-	return
+	_, _ = io.Copy(w, resp.Body)
 }
 
 func (h *HttpServer) send(t string, data interface{}) {

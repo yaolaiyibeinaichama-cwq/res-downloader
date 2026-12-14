@@ -29,6 +29,13 @@
     "about": "About"
   },
   "index": {
+    "preview_local": "Local playback",
+    "preview_online": "Online playback",
+    "preview_failed": "Preview unavailable or timed out. Capture again or download first.",
+    "preview_missing": "Cannot read file. Check the current download folder.",
+    "preview_codec": "Local playback failed. Check the file in your system player.",
+    "retry_preview": "Retry",
+    "open_location": "Open folder",
     "channels_only": "Channels only",
     "columns": "Columns",
     "reset_layout": "Reset layout",

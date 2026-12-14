@@ -1,203 +1,132 @@
 <template>
-  <NModal
-      style="--wails-draggable:no-drag"
-      :show="showModal"
-      :on-update:show="changeShow"
-      preset="card"
-      class="w-[540px] h-auto"
-      :title="t('index.preview')"
-      display-directive="show"
-      :on-after-enter="onAfterEnter"
-      :on-after-leave="onAfterLeave"
-  >
-    <div class="flex justify-center w-full h-[80vh]">
-      <video
-          class="video-js vjs-default-skin w-full h-full"
-          ref="videoPlayer"
-          controls
-          preload="auto"
-      ></video>
+  <NModal style="--wails-draggable:no-drag" :show="showModal" @update:show="changeShow"
+          preset="card" class="w-[min(760px,92vw)]" :title="t('index.preview')"
+          @after-enter="start" @after-leave="stop">
+    <div class="h-[68vh] bg-black flex items-center justify-center" ref="host"></div>
+    <div class="flex items-center gap-2 mt-3 text-sm">
+      <span class="flex-1" :class="error ? 'text-red-500' : 'opacity-75'">{{ error || source }}</span>
+      <NButton v-if="error" size="small" @click="start">{{ t('index.retry_preview') }}</NButton>
+      <NButton v-if="previewRow?.Status === 'done' && previewRow?.SavePath" size="small" @click="appApi.openFolder({filePath: previewRow.SavePath})">{{ t('index.open_location') }}</NButton>
     </div>
   </NModal>
 </template>
 
 <script setup lang="ts">
-import { ref} from "vue"
-import "video.js/dist/video-js.css"
-import videojs from "video.js"
-import flvjs from "flv.js"
-import axios from "axios"
-// @ts-ignore
-import { getDecryptionArray } from '@/assets/js/decrypt.js'
-import type Player from "video.js/dist/types/player"
+import {ref, onBeforeUnmount} from 'vue'
+import 'video.js/dist/video-js.css'
+import videojs from 'video.js'
+import flvjs from 'flv.js'
+import type Player from 'video.js/dist/types/player'
 import {useI18n} from 'vue-i18n'
+import {OpenPlayback, ClosePlayback} from '../../wailsjs/go/core/Bind'
+import appApi from '@/api/app'
+import type {appType} from '@/types/app'
+// @ts-ignore
+import {getDecryptionArray} from '@/assets/js/decrypt.js'
 
 const {t} = useI18n()
-const videoPlayer = ref<HTMLElement | any>(null)
-let player: Player | null = null
-let flvPlayer: flvjs.Player | null = null
-let sourceBuffer: SourceBuffer | null = null
-let isLoading = false
-let isOver = false
-let startByte = 0
-const chunkSize = 5 * 1024 * 1024
-let endByte = startByte + chunkSize - 1
-let decodeArr: any = null
-let mediaSource: MediaSource
-let rowUrl = ''
+const props = defineProps<{showModal: boolean, previewRow?: appType.MediaInfo}>()
+const emit = defineEmits(['update:showModal', 'localSize'])
+const host = ref<HTMLDivElement>()
+const error = ref('')
+const source = ref('')
+let video: HTMLVideoElement | undefined
+let player: Player | undefined
+let live: flvjs.Player | undefined
+let token = ''
+let generation = 0
+let timeout: number | undefined
 
-const props = defineProps<{
-  showModal: boolean
-  previewRow: any
-}>()
-const emits = defineEmits(["update:showModal"])
-
-const changeShow = (value: boolean) => emits("update:showModal", value)
-
-const onAfterEnter = () => {
-  if (props.previewRow.DecodeKey) {
-    playVideoWithoutTotalLength()
-  } else if (props.previewRow.Classify === "live") {
-    playFlvStream()
-  } else {
-    setupVideoJsPlayer()
+function stop() {
+  generation++
+  clearTimeout(timeout)
+  if (token) void ClosePlayback(token)
+  token = ''
+  live?.destroy()
+  live = undefined
+  player?.dispose()
+  player = undefined
+  if (video) {
+    video.pause()
+    video.removeAttribute('src')
+    video.load()
+    video.remove()
+    video = undefined
   }
 }
+function changeShow(show: boolean) {
+  if (!show) stop()
+  emit('update:showModal', show)
+}
+onBeforeUnmount(stop)
 
-const onAfterLeave = () => {
-  if (props.previewRow.Classify === "live" && flvPlayer) {
-    flvPlayer.unload()
-    flvPlayer.detachMediaElement()
-    flvPlayer.destroy()
-    flvPlayer = null
-  } else if (player) {
-    player.pause()
-  }
-  if (startByte){
-    videoPlayer.value?.pause()
-    videoPlayer.value?.removeEventListener("seeking", handleSeeking)
-    videoPlayer.value?.removeEventListener("timeupdate", handleTimeupdate)
-  }
+function encodePrefix(key: string) {
+  const bytes: Uint8Array = getDecryptionArray(key)
+  let raw = ''
+  for (let i = 0; i < bytes.length; i += 8192) raw += String.fromCharCode(...bytes.subarray(i, i + 8192))
+  return btoa(raw)
 }
 
-const playFlvStream = () => {
+async function start() {
+  stop()
+  const row = props.previewRow
+  if (!props.showModal || !row || !host.value) return
+  const local = row.Status === 'done' && !!row.SavePath
+  const session = generation
+  error.value = ''
+  source.value = t(local ? 'index.preview_local' : 'index.preview_online')
+  const fail = (reason = local ? 'index.preview_codec' : 'index.preview_failed') => {
+    if (session !== generation) return
+    error.value = t(reason)
+    stop()
+  }
+  const wait = () => {
+    if (session !== generation) return
+    clearTimeout(timeout)
+    timeout = window.setTimeout(() => fail(), 20000)
+  }
+  const ready = () => { if (session === generation) clearTimeout(timeout) }
+  wait()
   try {
-    if (!flvjs.isSupported() || !videoPlayer.value) return
-
-    flvPlayer = flvjs.createPlayer({ type: "flv", url: window?.$baseUrl + "/api/preview?url=" + encodeURIComponent(props.previewRow.Url) })
-    flvPlayer.attachMediaElement(videoPlayer.value)
-    flvPlayer.load()
-    flvPlayer.play()
-  }catch (e) {
-
-  }
-}
-
-const setupVideoJsPlayer = () => {
-  if (!videoPlayer.value) return
-
-  if (!player) {
-    player = videojs(videoPlayer.value, {
-      controls: true,
-      autoplay: false,
-      preload: "auto",
-    })
-  }
-
-  player.src({
-    src: window?.$baseUrl + "/api/preview?url=" + encodeURIComponent(props.previewRow.Url),
-    type: props.previewRow.ContentType,
-    withCredentials: true,
-  })
-  player.play()
-}
-
-const playVideoWithoutTotalLength = () => {
-  rowUrl = window?.$baseUrl + "/api/preview?url=" + encodeURIComponent(buildUrlWithParams(props.previewRow.Url))
-  mediaSource = new MediaSource()
-  videoPlayer.value.src = URL.createObjectURL(mediaSource)
-  videoPlayer.value.play()
-  isOver = false
-  startByte = 0
-  endByte = startByte + chunkSize - 1
-  decodeArr = getDecryptionArray(props.previewRow.DecodeKey)
-  sourceBuffer = null
-  mediaSource.addEventListener("sourceopen", () => {
-    sourceBuffer = mediaSource.addSourceBuffer('video/mp4; codecs="avc1.42E01E, mp4a.40.2"')
-    downloadChunk()
-  })
-
-  videoPlayer.value.addEventListener("seeking", handleSeeking)
-  videoPlayer.value.addEventListener("timeupdate", handleTimeupdate)
-}
-
-const buildUrlWithParams = (url: string) => {
-  const parsedUrl = new URL(url)
-  const queryParams = parsedUrl.searchParams
-  if (queryParams.has("encfilekey") && queryParams.has("token")) {
-    return `${parsedUrl.origin}${parsedUrl.pathname}?encfilekey=${queryParams.get("encfilekey")}&token=${queryParams.get("token")}`
-  }
-  return url
-}
-
-const handleSeeking = () => {
-  const currentTime = videoPlayer.value.currentTime
-  const bufferedEnd = videoPlayer.value.buffered.end(videoPlayer.value.buffered.length - 1)
-
-  if (currentTime > bufferedEnd && !isLoading && !isOver) {
-    downloadChunk()
-  }
-}
-
-const handleTimeupdate = () => {
-  if (videoPlayer.value.buffered.length > 0) {
-    const bufferedEnd = videoPlayer.value.buffered.end(videoPlayer.value.buffered.length - 1);
-    const timeToEnd = bufferedEnd - videoPlayer.value.currentTime;
-
-    // 如果剩余播放时间不足10秒，加载更多数据
-    if (timeToEnd < 10 && !isLoading && !isOver) {
-      downloadChunk()
+    const el = document.createElement('video')
+    video = el
+    el.controls = true
+    el.playsInline = true
+    el.className = 'w-full h-full object-contain'
+    host.value.appendChild(el)
+    el.addEventListener('error', () => fail())
+    el.addEventListener('canplay', ready)
+    el.addEventListener('playing', ready)
+    el.addEventListener('waiting', wait)
+    const base = window.$baseUrl
+    if (local || row.DecodeKey) {
+      const info = await OpenPlayback(row, local ? '' : encodePrefix(row.DecodeKey))
+      if (session !== generation) { void ClosePlayback(info.Token); return }
+      token = info.Token
+      if (local && info.Size > 0) emit('localSize', row, info.Size)
+      el.src = `${base}/api/playback?id=${encodeURIComponent(token)}`
+      await el.play()
+    } else {
+      const url = `${base}/api/preview?url=${encodeURIComponent(row.Url)}`
+      if (row.Classify === 'live') {
+        if (!flvjs.isSupported()) return fail()
+        live = flvjs.createPlayer({type: 'flv', url})
+        live.on(flvjs.Events.ERROR, () => fail())
+        live.attachMediaElement(el)
+        live.load()
+        await live.play()
+      } else {
+        el.classList.add('video-js')
+        player = videojs(el, {controls: true, fill: true, preload: 'auto'})
+        player.on('error', () => fail())
+        player.src({src: url, type: row.ContentType})
+        await player.play()
+      }
     }
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'NotAllowedError') { ready(); return }
+    if (e instanceof DOMException && e.name === 'AbortError' && video?.paused) return
+    fail(local && !token ? 'index.preview_missing' : undefined)
   }
 }
-
-const downloadChunk = () => {
-  if (sourceBuffer?.updating) return;
-
-  isLoading = true
-  try {
-    axios.get(rowUrl, { headers: { Range: `bytes=${startByte}-${endByte}` }, responseType: "arraybuffer" })
-        .then(response => {
-          let chunk = new Uint8Array(response.data)
-
-          // 解密前 13702 字节
-          for (let i = 0; i < chunk.byteLength && startByte + i < decodeArr.length; i++) {
-            chunk[i] ^= decodeArr[startByte + i]
-          }
-
-          // 更新字节范围，准备请求下一个分片
-          startByte = endByte + 1
-          endByte = startByte + chunkSize - 1
-
-          if (sourceBuffer && !sourceBuffer.updating) {
-            sourceBuffer.appendBuffer(chunk);
-          } else {
-            console.error("SourceBuffer is updating, cannot append buffer right now.");
-          }
-          isLoading = false
-          if (response.data.byteLength === 0) {
-            isOver = true
-            mediaSource?.endOfStream()
-          }
-        })
-        .catch(() => {
-          isLoading = false
-          isOver = true
-        })
-  }catch (e) {
-    isLoading = false
-    isOver = true
-  }
-}
-
 </script>
