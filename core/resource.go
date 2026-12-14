@@ -157,6 +157,9 @@ func (r *Resource) download(mediaInfo shared.MediaInfo, decodeStr string) error 
 	headers, _ := r.parseHeaders(mediaInfo)
 
 	downloader := NewFileDownloader(rawUrl, mediaInfo.SavePath, globalConfig.TaskNumber, headers)
+	if globalConfig.Quality == 0 && mediaInfo.Classify == "video" {
+		downloader.variants = channelVariants(parsed, mediaInfo.OtherData["wx_file_formats"])
+	}
 	d := &resourceDownload{downloader, make(chan struct{})}
 	r.tasksMu.Lock()
 	defer r.tasksMu.Unlock()
@@ -194,7 +197,11 @@ func (r *Resource) runDownload(d *resourceDownload, mediaInfo shared.MediaInfo, 
 		}
 		r.sendProgress(mediaInfo, message, shared.DownloadStatusRunning, speed, remainingSeconds(totalDownloaded, totalSize, speed))
 	}
-	r.progressEventsEmit(mediaInfo, "0%", shared.DownloadStatusRunning)
+	initial := "0%"
+	if len(downloader.variants) > 0 {
+		initial = "选择画质"
+	}
+	r.progressEventsEmit(mediaInfo, initial, shared.DownloadStatusRunning)
 	err := downloader.Start()
 	mediaInfo.SavePath = downloader.FileName
 	if err == nil && decodeStr != "" && downloader.ctx.Err() == nil {

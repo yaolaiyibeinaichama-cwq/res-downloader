@@ -52,6 +52,7 @@ type FileDownloader struct {
 	DownloadTaskList                      []*DownloadTask
 	progressCallback                      ProgressCallback
 	onRetry                               func()
+	variants                              []string
 	ctx                                   context.Context
 	cancelFunc                            context.CancelFunc
 	client                                *http.Client
@@ -171,6 +172,20 @@ func (fd *FileDownloader) init() error {
 	}
 
 	fd.setHeaders(request)
+	if len(fd.variants) != 0 {
+		fd.Url = bestVariant(ctx, fd.client, request, fd.variants)
+		if err := fd.ctx.Err(); err != nil {
+			return err
+		}
+		cancel()
+		headCtx, stop := context.WithTimeout(fd.ctx, fd.probeTimeout)
+		defer stop()
+		request = request.Clone(headCtx)
+		request.URL, err = url.Parse(fd.Url)
+		if err != nil {
+			return err
+		}
+	}
 
 	// HEAD 只是分片探测，部分源只允许 GET。
 	fd.TotalSize = -1
