@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -178,6 +179,10 @@ func (fd *FileDownloader) init() error {
 			fd.IsMultiPart = fd.totalTasks != 1 && strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes") && fd.TotalSize >= 2*MinPartSize
 		}
 	}
+	// Some CDNs omit Accept-Ranges or reject HEAD but support byte ranges.
+	if fd.totalTasks != 1 && !fd.IsMultiPart && (fd.TotalSize < 0 || fd.TotalSize >= 2*MinPartSize) && fd.ctx.Err() == nil {
+		fd.probeRange(request)
+	}
 	if err := fd.ctx.Err(); err != nil {
 		return err
 	}
@@ -199,6 +204,27 @@ func (fd *FileDownloader) init() error {
 			return err
 		}
 		fd.FileName = fmt.Sprintf("%s(%d)%s", base, i, ext)
+	}
+}
+
+func (fd *FileDownloader) probeRange(head *http.Request) {
+	ctx, cancel := context.WithTimeout(fd.ctx, fd.probeTimeout)
+	defer cancel()
+	req := head.Clone(ctx)
+	req.Method = http.MethodGet
+	req.Header.Set("Range", "bytes=0-0")
+	resp, err := fd.client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent {
+		return
+	}
+	s, ok := strings.CutPrefix(resp.Header.Get("Content-Range"), "bytes 0-0/")
+	size, err := strconv.ParseInt(s, 10, 64)
+	if ok && err == nil && size >= 2*MinPartSize {
+		fd.TotalSize, fd.IsMultiPart = size, true
 	}
 }
 

@@ -31,6 +31,10 @@ func downloadServer(t *testing.T, handler http.HandlerFunc) *FileDownloader {
 func TestDownloadHeadTimeoutAndRestart(t *testing.T) {
 	var calls atomic.Int32
 	fd := downloadServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.WriteHeader(200)
+			return
+		}
 		if r.Header.Get("Range") != "" || r.Header.Get("If-Range") != "" {
 			t.Error("stale range headers")
 		}
@@ -67,6 +71,10 @@ func TestDownloadIdleTimeout(t *testing.T) {
 			w.WriteHeader(405)
 			return
 		}
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.WriteHeader(200)
+			return
+		}
 		calls.Add(1)
 		fmt.Fprint(w, "partial")
 		w.(http.Flusher).Flush()
@@ -87,7 +95,7 @@ func TestDownloadIdleTimeout(t *testing.T) {
 func TestDownloadCancelDuringBody(t *testing.T) {
 	started := make(chan struct{})
 	fd := downloadServer(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == "HEAD" {
+		if r.Method == "HEAD" || r.Header.Get("Range") == "bytes=0-0" {
 			return
 		}
 		fmt.Fprint(w, "partial")
@@ -113,6 +121,42 @@ func TestDownloadCancelDuringBody(t *testing.T) {
 	}
 	if _, err := os.Stat(fd.FileName); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("partial file left behind: %v", err)
+	}
+}
+
+func TestEightConcurrentRangesWithoutHead(t *testing.T) {
+	data := make([]byte, 8*MinPartSize)
+	for i := range data {
+		data[i] = byte(i / MinPartSize)
+	}
+	var started atomic.Int32
+	all := make(chan struct{})
+	fd := downloadServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.WriteHeader(405)
+			return
+		}
+		if r.Header.Get("Range") != "bytes=0-0" {
+			if started.Add(1) == 8 {
+				close(all)
+			}
+			select {
+			case <-all:
+			case <-time.After(3 * time.Second):
+				t.Error("eight ranges not concurrent")
+				w.WriteHeader(500)
+				return
+			}
+		}
+		http.ServeContent(w, r, "file", time.Time{}, bytes.NewReader(data))
+	})
+	fd.totalTasks = 8
+	if err := fd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(fd.FileName)
+	if err != nil || started.Load() != 8 || !bytes.Equal(data, got) {
+		t.Fatal("incorrect concurrent download", err)
 	}
 }
 
