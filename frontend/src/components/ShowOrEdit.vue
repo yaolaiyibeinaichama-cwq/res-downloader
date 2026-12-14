@@ -12,16 +12,17 @@
         @blur="handleChange"
     />
 
-    <n-tooltip
+    <n-popover
         v-else
+        :disabled="!inputValue"
         trigger="hover"
         placement="top"
     >
       <template #trigger>
-        <div class="ellipsis-2">{{ inputValue }}</div>
+        <div class="ellipsis-2 cursor-text leading-5 break-words" :class="{'opacity-40': !inputValue}">{{ inputValue || '—' }}</div>
       </template>
-      <div class="ellipsis-2">{{ inputValue }}</div>
-    </n-tooltip>
+      <div style="max-width: min(600px, 70vw); max-height: 40vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; line-height: 1.7" @click.stop>{{ inputValue }}</div>
+    </n-popover>
   </div>
 </template>
 

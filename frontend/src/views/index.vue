@@ -107,6 +107,8 @@
     </div>
     <div class="flex-1">
       <NDataTable
+          class="resource-list"
+          table-layout="fixed"
           :columns="columns"
           :data="filteredData"
           :bordered="false"
@@ -114,7 +116,7 @@
           :row-key="rowKey"
           :virtual-scroll="true"
           :header-height="48"
-          :height-for-row="()=> 48"
+          :height-for-row="()=> 60"
           :checked-row-keys="checkedRowKeysValue"
           @update:checked-row-keys="handleCheck"
           @update:filters="updateFilters"
@@ -283,7 +285,7 @@ const columns = ref<any[]>([
         placement: 'top'
       }, {
         trigger: () => h('span', {
-          class: 'cursor-default'
+          class: 'block truncate cursor-default'
         }, row.Domain),
         default: () => row.Url
       })
@@ -310,9 +312,11 @@ const columns = ref<any[]>([
     render: (row: appType.MediaInfo) => {
       if (row.Classify === "image") {
         return h("div", {
-          style: "width: 100%;max-height:80px;overflow:hidden;"
+          style: "width: 100%;max-height:42px;overflow:hidden;"
         }, h(NImage, {
           objectFit: "contain",
+          height: 42,
+          width: 54,
           lazy: true,
           "render-toolbar": renderToolbar,
           src: row.Url
@@ -351,13 +355,15 @@ const columns = ref<any[]>([
   {
     title: computed(() => t("index.status")),
     key: "Status",
-    width: 80,
+    width: 96,
     render: (row: appType.MediaInfo) => {
       let status = "info"
       if (row.Status === "done" || row.Status === "running") {
         status = "success"
       } else if (row.Status === "pending") {
         status = "warning"
+      } else if (row.Status === "error") {
+        status = "error"
       }
 
       return h(
@@ -367,7 +373,7 @@ const columns = ref<any[]>([
             type: status as any,
             size: "small",
             style: {
-              margin: "2px"
+              maxWidth: '100%'
             },
             onClick: () => {
               if (row.SavePath && row.Status === "done") {
@@ -379,7 +385,8 @@ const columns = ref<any[]>([
           },
           {
             default: () => {
-              return row.Status === "running" && row.SavePath ? row.SavePath : dwStatus.value[row.Status as keyof typeof dwStatus]
+              const label = row.Status === "running" && row.SavePath ? row.SavePath : dwStatus.value[row.Status as keyof typeof dwStatus]
+              return h('span', {class: 'block truncate', style: 'max-width: 64px', title: label}, label)
             }
           }
       )
@@ -412,12 +419,12 @@ const columns = ref<any[]>([
       })
     ]),
     key: "Description",
-    width: 150,
-    render: (row: appType.MediaInfo, index: number) => {
+    render: (row: appType.MediaInfo) => {
       return h(ShowOrEdit, {
-        value: row.Description,
+        key: row.Id,
+        value: row.Description ?? '',
         onUpdateValue(v: string) {
-          data.value[index].Description = v
+          row.Description = v
           cacheData()
         }
       })
@@ -426,7 +433,7 @@ const columns = ref<any[]>([
   {
     title: computed(() => t("index.resource_size")),
     key: "Size",
-    width: 120,
+    width: 106,
     sorter: (row1: appType.MediaInfo, row2: appType.MediaInfo) => row1.Size - row2.Size,
     render(row: appType.MediaInfo, index: number) {
       return formatSize(row.Size)
@@ -435,22 +442,18 @@ const columns = ref<any[]>([
   {
     title: computed(() => t("index.save_path")),
     key: "SavePath",
-    render(row: appType.MediaInfo, index: number) {
-      return h("a",
-          {
-            href: "javascript:;",
-            class: "ellipsis-2",
-            style: {
-              color: "#5a95d0"
-            },
-            onClick: () => {
-              if (row.SavePath && row.Status === "done") {
-                appApi.openFolder({filePath: row.SavePath})
-              }
-            }
-          },
-          row.Status === "running" ? "" : row.SavePath
-      )
+    width: 126,
+    render(row: appType.MediaInfo) {
+      const path = row.SavePath
+      const done = row.Status === 'done'
+      if (!path || (!done && row.Status !== 'error')) return h('span', {class: 'opacity-40'}, '—')
+      return h(NPopover, {trigger: 'hover', placement: 'top', style: 'max-width: min(540px, 70vw); overflow-wrap: anywhere; user-select: text'}, {
+        trigger: () => done
+          ? h('button', {type: 'button', class: 'block w-full truncate text-left text-sky-600 dark:text-sky-400 hover:underline',
+              onClick: () => appApi.openFolder({filePath: path})}, path.split(/[\\/]/).pop())
+          : h('span', {class: 'block truncate text-red-500'}, path),
+        default: () => path
+      })
     }
   },
   {
@@ -1002,3 +1005,10 @@ const checkLoading = () => {
   }, 6000)
 }
 </script>
+
+<style scoped>
+.resource-list :deep(td.n-data-table-td) {
+  height: 60px;
+  padding: 8px;
+}
+</style>
