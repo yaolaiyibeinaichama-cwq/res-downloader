@@ -191,6 +191,10 @@ func (r *Resource) download(mediaInfo shared.MediaInfo, decodeStr string) error 
 func (r *Resource) runDownload(d *resourceDownload, mediaInfo shared.MediaInfo, decodeStr string) {
 	downloader := d.FileDownloader
 	var last time.Time
+	downloader.onRetry = func() {
+		last = time.Time{}
+		r.progressEventsEmit(mediaInfo, "补分片", shared.DownloadStatusRunning)
+	}
 	downloader.progressCallback = func(totalDownloaded, totalSize float64, taskID int, taskProgress float64) {
 		if time.Since(last) < 150*time.Millisecond {
 			return

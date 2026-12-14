@@ -25,9 +25,10 @@ const (
 type ProgressCallback func(totalDownloaded float64, totalSize float64, taskID int, taskProgress float64)
 
 type ProgressChan struct {
-	taskID int
-	bytes  int64
-	total  int64
+	retrying bool
+	taskID   int
+	bytes    int64
+	total    int64
 }
 
 type DownloadTask struct {
@@ -50,6 +51,7 @@ type FileDownloader struct {
 	Headers                               map[string]string
 	DownloadTaskList                      []*DownloadTask
 	progressCallback                      ProgressCallback
+	onRetry                               func()
 	ctx                                   context.Context
 	cancelFunc                            context.CancelFunc
 	client                                *http.Client
@@ -293,6 +295,12 @@ func (fd *FileDownloader) startDownload() error {
 	positions := make([]int64, len(fd.DownloadTaskList))
 	var downloaded int64
 	for p := range progressChan {
+		if p.retrying {
+			if fd.onRetry != nil && ctx.Err() == nil {
+				fd.onRetry()
+			}
+			continue
+		}
 		downloaded += p.bytes - positions[p.taskID]
 		positions[p.taskID] = p.bytes
 		if fd.progressCallback != nil && ctx.Err() == nil {
@@ -334,6 +342,9 @@ func (fd *FileDownloader) startDownloadTask(ctx context.Context, progressChan ch
 		err := fd.doDownloadTask(ctx, progressChan, task)
 		if err == nil || errors.Is(err, errRange) || attempt == MaxRetries {
 			return err
+		}
+		if fd.IsMultiPart && ctx.Err() == nil {
+			progressChan <- ProgressChan{retrying: true}
 		}
 		select {
 		case <-ctx.Done():
@@ -406,6 +417,9 @@ func (fd *FileDownloader) doDownloadTask(parent context.Context, progressChan ch
 	}
 
 	buf := make([]byte, 32*1024)
+	// A trickle of bytes can keep the idle timer alive indefinitely. Require
+	// a small amount of useful progress per window on resumable parts.
+	windowStart, windowBytes := time.Now(), task.downloadedSize
 	for {
 		n, err := resp.Body.Read(buf)
 		if ctx.Err() != nil {
@@ -427,6 +441,12 @@ func (fd *FileDownloader) doDownloadTask(parent context.Context, progressChan ch
 			progressChan <- ProgressChan{taskID: task.taskID, bytes: task.downloadedSize, total: total}
 			if fd.IsMultiPart && task.downloadedSize == expected {
 				return nil
+			}
+			if fd.IsMultiPart && time.Since(windowStart) >= fd.idleTimeout {
+				if task.downloadedSize-windowBytes < 4096 {
+					return context.DeadlineExceeded
+				}
+				windowStart, windowBytes = time.Now(), task.downloadedSize
 			}
 		}
 

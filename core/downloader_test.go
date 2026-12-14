@@ -160,6 +160,63 @@ func TestEightConcurrentRangesWithoutHead(t *testing.T) {
 	}
 }
 
+func TestStalledPartAt99Percent(t *testing.T) {
+	for _, trickle := range []bool{false, true} {
+		t.Run(fmt.Sprintf("trickle=%v", trickle), func(t *testing.T) {
+			data := make([]byte, 8*MinPartSize)
+			for i := range data {
+				data[i] = byte(i % 251)
+			}
+			cut := len(data) - 32*1024
+			var resumed atomic.Bool
+			fd := downloadServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					var start, end int
+					if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &start, &end); err != nil {
+						t.Error("unexpected full restart")
+						w.WriteHeader(400)
+						return
+					}
+					if end == len(data)-1 && start == 7*MinPartSize {
+						w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(data)))
+						w.WriteHeader(206)
+						w.Write(data[start:cut])
+						w.(http.Flusher).Flush()
+						if trickle {
+							for i := cut; i < cut+50; i++ {
+								select {
+								case <-r.Context().Done():
+									return
+								case <-time.After(25 * time.Millisecond):
+									w.Write(data[i : i+1])
+									w.(http.Flusher).Flush()
+								}
+							}
+						}
+						<-r.Context().Done()
+						return
+					}
+					if start >= cut && end == len(data)-1 {
+						resumed.Store(true)
+					}
+				}
+				http.ServeContent(w, r, "file", time.Time{}, bytes.NewReader(data))
+			})
+			fd.totalTasks = 8
+			fd.idleTimeout = 300 * time.Millisecond
+			retries := 0
+			fd.onRetry = func() { retries++ }
+			if err := fd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(fd.FileName)
+			if err != nil || retries != 1 || !resumed.Load() || !bytes.Equal(data, got) {
+				t.Fatalf("retry=%d resumed=%v err=%v", retries, resumed.Load(), err)
+			}
+		})
+	}
+}
+
 func TestDownloadRange(t *testing.T) {
 	data := append(bytes.Repeat([]byte("a"), MinPartSize), bytes.Repeat([]byte("b"), MinPartSize)...)
 	for _, fallback := range []bool{false, true} {
