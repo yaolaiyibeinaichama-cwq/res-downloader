@@ -134,7 +134,10 @@ func (p *Proxy) setTransport() {
 }
 
 func (p *Proxy) matchPlugin(host string) shared.Plugin {
-	domain := shared.GetTopLevelDomain(host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	domain := shared.GetTopLevelDomain(strings.ToLower(host))
 	if plugin, ok := pluginRegistry[domain]; ok {
 		return plugin
 	}

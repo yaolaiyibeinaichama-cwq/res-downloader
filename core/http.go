@@ -344,7 +344,10 @@ func (h *HttpServer) download(w http.ResponseWriter, r *http.Request) {
 		h.error(w, err.Error())
 		return
 	}
-	resourceOnce.download(data.MediaInfo, data.DecodeStr)
+	if err := resourceOnce.download(data.MediaInfo, data.DecodeStr); err != nil {
+		h.error(w, err.Error())
+		return
+	}
 	h.success(w)
 }
 

@@ -225,7 +225,7 @@ const dwStatus = computed<any>(() => {
 })
 
 const maxConcurrentDownloads = computed(() => {
-  return store.globalConfig.DownNumber
+  return Math.max(1, Math.floor(store.globalConfig.DownNumber) || 1)
 })
 
 const classify = ref([
@@ -352,7 +352,7 @@ const columns = ref<any[]>([
     title: computed(() => t("index.status")),
     key: "Status",
     width: 80,
-    render: (row: appType.MediaInfo, index: number) => {
+    render: (row: appType.MediaInfo) => {
       let status = "info"
       if (row.Status === "done" || row.Status === "running") {
         status = "success"
@@ -372,14 +372,14 @@ const columns = ref<any[]>([
             onClick: () => {
               if (row.SavePath && row.Status === "done") {
                 appApi.openFolder({filePath: row.SavePath})
-              } else if (row.Status === "ready") {
-                download(row, index)
+              } else if (row.Status === "ready" || row.Status === "error") {
+                download(row)
               }
             }
           },
           {
             default: () => {
-              return row.Status === "running" ? row.SavePath : dwStatus.value[row.Status as keyof typeof dwStatus]
+              return row.Status === "running" && row.SavePath ? row.SavePath : dwStatus.value[row.Status as keyof typeof dwStatus]
             }
           }
       )
@@ -472,8 +472,15 @@ const loading = ref(false)
 const loadingText = ref("")
 const showImport = ref(false)
 const showPassword = ref(false)
-const downloadQueue = ref<appType.MediaInfo[]>([])
-let activeDownloads = 0
+const downloadQueue: appType.MediaInfo[] = []
+interface DownloadTask {
+  id: string
+  row: appType.MediaInfo
+  starting: boolean
+  cancelling: boolean
+}
+const activeDownloads = new Map<string, DownloadTask>()
+let attempt = 0
 let isOpenProxy = false
 let isInstall = false
 
@@ -510,6 +517,9 @@ onMounted(() => {
   const cache = localStorage.getItem("resources-data")
   if (cache) {
     data.value = JSON.parse(cache)
+    for (const row of data.value) {
+      if (row.Status === 'pending' || row.Status === 'running') resetDownload(row)
+    }
   }
 
   const choiceCache = localStorage.getItem("remember-clear-choice")
@@ -539,41 +549,16 @@ onMounted(() => {
     }
   })
 
+  let warnedMissingMetadata = false
   eventStore.addHandle({
-    type: "downloadProgress",
-    event: (res: { Id: string, SavePath: string, Status: string, Message: string }) => {
-      switch (res.Status) {
-        case "running":
-          updateItem(res.Id, item => {
-            item.SavePath = res.Message
-            item.Status = 'running'
-          })
-          break
-        case "done":
-          updateItem(res.Id, item => {
-            item.SavePath = res.SavePath
-            item.Status = 'done'
-          })
-          if (activeDownloads > 0) {
-            activeDownloads--
-          }
-          cacheData()
-          checkQueue()
-          break
-        case "error":
-          updateItem(res.Id, item => {
-            item.SavePath = res.Message
-            item.Status = 'error'
-          })
-          if (activeDownloads > 0) {
-            activeDownloads--
-          }
-          cacheData()
-          checkQueue()
-          break
-      }
+    type: 'wxMissingMetadata',
+    event: () => {
+      if (warnedMissingMetadata) return
+      warnedMissingMetadata = true
+      window.$message?.warning('检测到视频号媒体流，但缺少视频信息。请重新打开视频详情；微信 4.2 可尝试随附的网页兼容工具。', {duration: 8000})
     }
   })
+  eventStore.addHandle({type: 'downloadProgress', event: handleDownloadProgress})
 })
 
 watch(() => {
@@ -586,11 +571,6 @@ watch(resourcesType, (n, o) => {
   localStorage.setItem("resources-type", JSON.stringify({res: resourcesType.value}))
   appApi.setType(resourcesType.value)
 })
-
-const updateItem = (id: string, updater: (item: any) => void) => {
-  const item = data.value.find(i => i.Id === id)
-  if (item) updater(item)
-}
 
 function cacheData() {
   localStorage.setItem("resources-data", JSON.stringify(data.value))
@@ -630,36 +610,10 @@ const buildClassify = () => {
 const dataAction = (row: appType.MediaInfo, index: number, type: string) => {
   switch (type) {
     case "down":
-      download(row, index)
+      download(row)
       break
     case "cancel":
-      if (row.Status === "pending") {
-        const queueIndex = downloadQueue.value.findIndex(item => item.Id === row.Id)
-        if (queueIndex !== -1) {
-          downloadQueue.value.splice(queueIndex, 1)
-        }
-        updateItem(row.Id, item => {
-          item.Status = 'ready'
-          item.SavePath = ''
-        })
-        cacheData()
-      } else if (row.Status === "running") {
-        appApi.cancel({id: row.Id}).then((res) => {
-          updateItem(row.Id, item => {
-            item.Status = 'ready'
-            item.SavePath = ''
-          })
-          if (activeDownloads > 0) {
-            activeDownloads--
-          }
-          cacheData()
-          checkQueue()
-          if (res.code === 0) {
-            window?.$message?.error(res.message)
-            return
-          }
-        })
-      }
+      cancelDownloads(new Set([row.Id]))
       break
     case "copy":
       ClipboardSetText(row.Url).then((is: boolean) => {
@@ -732,52 +686,22 @@ const batchDown = async () => {
     return
   }
 
-  data.value.forEach((item, index) => {
+  data.value.forEach(item => {
     if (checkedRowKeysValue.value.includes(item.Id) && item.Classify !== 'live' && item.Classify !== 'm3u8') {
-      download(item, index)
+      download(item)
     }
   })
 
   checkedRowKeysValue.value = []
 }
 
-const batchCancel = async () => {
+const batchCancel = () => {
   if (checkedRowKeysValue.value.length <= 0) {
     window?.$message?.error(t("index.use_data"))
     return
   }
-  loading.value = true
-  const cancelTasks: Promise<any>[] = []
-  data.value.forEach((item, index) => {
-    if (!checkedRowKeysValue.value.includes(item.Id)) {
-      return
-    }
-
-    if (item.Status === "pending") {
-      const queueIndex = downloadQueue.value.findIndex(qItem => qItem.Id === item.Id)
-      if (queueIndex !== -1) {
-        downloadQueue.value.splice(queueIndex, 1)
-      }
-      item.Status = 'ready'
-      item.SavePath = ''
-      return
-    }
-
-    if (item.Status === "running") {
-      if (activeDownloads > 0) {
-        activeDownloads--
-      }
-      cancelTasks.push(appApi.cancel({id: item.Id}).then(() => {
-        item.Status = 'ready'
-        item.SavePath = ''
-        checkQueue()
-      }))
-    }
-  })
-  await Promise.allSettled(cancelTasks)
-  loading.value = false
+  cancelDownloads(new Set(checkedRowKeysValue.value))
   checkedRowKeysValue.value = []
-  cacheData()
 }
 
 const batchExport = (type?: string) => {
@@ -819,55 +743,100 @@ const uint8ArrayToBase64 = (bytes: any) => {
   return window.btoa(Array.from(bytes, (byte: any) => String.fromCharCode(byte)).join(''))
 }
 
-const download = (row: appType.MediaInfo, index: number) => {
+const download = (row: appType.MediaInfo) => {
   if (!store.globalConfig.SaveDirectory) {
     window?.$message?.error(t("index.save_path_empty"))
     return
   }
 
-  if (data.value.some(item => item.Id === row.Id && item.Status === "running")) {
-    return
+  const duplicate = (item: appType.MediaInfo) => item.Id === row.Id || item.Url === row.Url
+  if (downloadQueue.some(duplicate) || Array.from(activeDownloads.values()).some(task => duplicate(task.row))) return
+  row.Status = 'pending'
+  row.SavePath = ''
+  downloadQueue.push(row)
+  checkQueue()
+  if (row.Status === 'pending') {
+    window.$message?.info(t('index.download_queued', {count: downloadQueue.length}))
   }
-
-  if (downloadQueue.value.some(item => item.Id === row.Id || item.Url === row.Url)) {
-    return
-  }
-
-  if (activeDownloads >= maxConcurrentDownloads.value) {
-    row.Status = "pending"
-    downloadQueue.value.push(row)
-    window?.$message?.info(t("index.download_queued", {count: downloadQueue.value.length}))
-    return
-  }
-
-  startDownload(row, index)
 }
 
-const startDownload = (row: appType.MediaInfo, index: number) => {
-  activeDownloads++
+function resetDownload(row: appType.MediaInfo) {
+  row.Status = 'ready'
+  row.SavePath = ''
+}
 
-  const decodeStr = row.DecodeKey
-      ? uint8ArrayToBase64(getDecryptionArray(row.DecodeKey))
-      : ""
+function finishDownload(task: DownloadTask, status: 'ready' | 'done' | 'error', path = '') {
+  // The HTTP response and progress event can arrive in either order.
+  if (!activeDownloads.delete(task.id)) return
+  task.row.Status = status
+  task.row.SavePath = path
+  queueMicrotask(checkQueue)
+  cacheData()
+}
 
-  appApi.download({...row, decodeStr}).then((res: appType.Res) => {
-    if (res.code === 0) {
-      window?.$message?.error(res.message)
+function handleDownloadProgress(res: appType.DownloadProgress) {
+  const task = activeDownloads.get(res.Id)
+  if (!task) return
+  if (res.Status === 'running') task.row.SavePath = res.Message
+  else if (res.Status === 'done') finishDownload(task, 'done', res.SavePath)
+  else if (res.Status === 'error') finishDownload(task, 'error', res.Message)
+  else if (res.Status === 'ready' && res.Message === 'cancelled') finishDownload(task, 'ready')
+}
+
+async function startDownload(row: appType.MediaInfo) {
+  // Keep the table key stable while isolating retries from late events.
+  const id = `${row.Id}-${Date.now()}-${++attempt}`
+  const task: DownloadTask = {id, row, starting: true, cancelling: false}
+  activeDownloads.set(id, task)
+  row.Status = 'running'
+  try {
+    const decodeStr = row.DecodeKey ? uint8ArrayToBase64(getDecryptionArray(row.DecodeKey)) : ''
+    const res = await appApi.download({...row, Id: id, decodeStr})
+    if (res.code === 0) throw new Error(res.message)
+    task.starting = false
+    if (task.cancelling && activeDownloads.has(id)) void cancelActive(task)
+  } catch (error) {
+    if (!activeDownloads.has(id)) return
+    const message = error instanceof Error ? error.message : String(error)
+    finishDownload(task, 'error', message)
+    window.$message?.error(message)
+  }
+}
+
+function cancelDownloads(ids: Set<DataTableRowKey>) {
+  for (let i = downloadQueue.length - 1; i >= 0; i--) {
+    if (ids.has(downloadQueue[i].Id)) resetDownload(downloadQueue.splice(i, 1)[0])
+  }
+  for (const task of activeDownloads.values()) {
+    if (!ids.has(task.row.Id) || task.cancelling) continue
+    task.cancelling = true
+    if (!task.starting) void cancelActive(task)
+  }
+  cacheData()
+}
+
+async function cancelActive(task: DownloadTask) {
+  try {
+    const res = await appApi.cancel({id: task.id})
+    if (res.code === 0 && res.message !== 'task not found') throw new Error(res.message)
+    // Cancel waits for exit, so a missed terminal event cannot strand the slot.
+    finishDownload(task, 'ready')
+  } catch (error) {
+    if (activeDownloads.has(task.id)) {
+      task.cancelling = false
+      window.$message?.error(error instanceof Error ? error.message : String(error))
     }
-  })
-}
-
-const checkQueue = () => {
-  if (downloadQueue.value.length > 0 && activeDownloads < maxConcurrentDownloads.value) {
-    const nextItem = downloadQueue.value.shift()
-    if (nextItem) {
-      const index = data.value.findIndex(item => item.Id === nextItem.Id)
-      if (index !== -1) {
-        startDownload(nextItem, index)
-      }
-    }
   }
 }
+
+function checkQueue() {
+  while (downloadQueue.length && activeDownloads.size < maxConcurrentDownloads.value) {
+    const row = downloadQueue.shift()!
+    if (data.value.includes(row)) void startDownload(row)
+  }
+}
+
+watch(maxConcurrentDownloads, checkQueue)
 
 const open = () => {
   isOpenProxy = true

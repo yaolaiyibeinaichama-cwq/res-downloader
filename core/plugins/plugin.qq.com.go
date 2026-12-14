@@ -3,22 +3,25 @@ package plugins
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
 	"github.com/elazarl/goproxy"
 	gonanoid "github.com/matoous/go-nanoid/v2"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"res-downloader/core/shared"
 	"strconv"
 	"strings"
+	"sync"
 )
 
-var qqMediaRegex = regexp.MustCompile(`get\s*media\(\)\{`)
+var qqMediaRegex = regexp.MustCompile(`\bget\s+media\s*\(\s*\)\s*\{`)
 var qqCommentRegex = regexp.MustCompile(`async\s*finderGetCommentDetail\((\w+)\)\s*\{return(.*?)\s*}\s*async`)
 
 type QqPlugin struct {
-	bridge *shared.Bridge
+	bridge      *shared.Bridge
+	mu          sync.Mutex
+	missingOnce sync.Once
 }
 
 func (p *QqPlugin) SetBridge(bridge *shared.Bridge) {
@@ -26,11 +29,14 @@ func (p *QqPlugin) SetBridge(bridge *shared.Bridge) {
 }
 
 func (p *QqPlugin) Domains() []string {
-	return []string{"qq.com"}
+	return []string{"qq.com", "qpic.cn"}
 }
 
 func (p *QqPlugin) OnRequest(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
-	if strings.Contains(r.Host, "qq.com") && strings.Contains(r.URL.Path, "/res-downloader/wechat") {
+	if r.URL.Hostname() == "wxapp.tc.qq.com" && r.URL.Path == "/res-downloader/wechat" {
+		if r.Method != http.MethodPost {
+			return r, p.buildEmptyResponse(r)
+		}
 		if p.bridge.GetConfig("WxAction").(bool) && r.URL.Query().Get("type") == "1" {
 			return p.handleWechatRequest(r, ctx)
 		} else if !p.bridge.GetConfig("WxAction").(bool) && r.URL.Query().Get("type") == "2" {
@@ -40,6 +46,9 @@ func (p *QqPlugin) OnRequest(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Requ
 		}
 	}
 
+	if wxDocument(r) {
+		r.Header.Set("Accept-Encoding", "identity")
+	}
 	return nil, nil
 }
 
@@ -48,38 +57,18 @@ func (p *QqPlugin) OnResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *http.
 		return nil
 	}
 
-	host := resp.Request.Host
-	Path := resp.Request.URL.Path
-
-	classify, _ := p.bridge.TypeSuffix(resp.Header.Get("Content-Type"))
-	if classify == "video" && strings.HasSuffix(host, "finder.video.qq.com") {
-		if strings.Contains(resp.Request.Header.Get("Origin"), "mp.weixin.qq.com") {
-			return nil
-		}
-		return resp
+	if !wxDocument(resp.Request) {
+		return p.mediaResponse(resp)
 	}
-
-	if strings.HasSuffix(host, "channels.weixin.qq.com") &&
-		(strings.Contains(Path, "/web/pages/feed") || strings.Contains(Path, "/web/pages/home")) {
-		return p.replaceWxJsContent(resp, ".js\"", ".js?v="+p.v()+"\"")
+	if resp.StatusCode != 200 {
+		return nil
 	}
+	return p.documentResponse(resp)
+}
 
-	if strings.HasSuffix(host, "res.wx.qq.com") {
-		respTemp := resp
-		is := false
-		if strings.HasSuffix(respTemp.Request.URL.RequestURI(), ".js?v="+p.v()) {
-			respTemp = p.replaceWxJsContent(respTemp, ".js\"", ".js?v="+p.v()+"\"")
-			is = true
-		}
-
-		if strings.Contains(Path, "web/web-finder/res/js/virtual_svg-icons-register.publish") {
-			body, err := io.ReadAll(respTemp.Body)
-			if err != nil {
-				return respTemp
-			}
-			bodyStr := string(body)
-			newBody := qqMediaRegex.
-				ReplaceAllString(bodyStr, `
+func patchFinderScript(bodyStr string) string {
+	newBody := qqMediaRegex.
+		ReplaceAllString(bodyStr, `
 							get media(){
 								if(this.objectDesc){
 									fetch("https://wxapp.tc.qq.com/res-downloader/wechat?type=1", {
@@ -91,8 +80,8 @@ func (p *QqPlugin) OnResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *http.
 			
 			`)
 
-			newBody = qqCommentRegex.
-				ReplaceAllString(newBody, `
+	newBody = qqCommentRegex.
+		ReplaceAllString(newBody, `
 							async finderGetCommentDetail($1) {
 								var res = await$2;
 								if (res?.data?.object?.objectDesc) {
@@ -105,22 +94,11 @@ func (p *QqPlugin) OnResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *http.
 								return res;
 							}async
 			`)
-			newBodyBytes := []byte(newBody)
-			respTemp.Body = io.NopCloser(bytes.NewBuffer(newBodyBytes))
-			respTemp.ContentLength = int64(len(newBodyBytes))
-			respTemp.Header.Set("Content-Length", fmt.Sprintf("%d", len(newBodyBytes)))
-			return respTemp
-		}
-		if is {
-			return respTemp
-		}
-	}
-
-	return nil
+	return newBody
 }
 
 func (p *QqPlugin) handleWechatRequest(r *http.Request, ctx *goproxy.ProxyCtx) (*http.Request, *http.Response) {
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
 	if err != nil {
 		return r, p.buildEmptyResponse(r)
 	}
@@ -132,7 +110,9 @@ func (p *QqPlugin) handleWechatRequest(r *http.Request, ctx *goproxy.ProxyCtx) (
 
 func (p *QqPlugin) handleMedia(body []byte) {
 	var result map[string]interface{}
-	if err := json.Unmarshal(body, &result); err != nil {
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.UseNumber()
+	if err := d.Decode(&result); err != nil {
 		return
 	}
 
@@ -151,7 +131,16 @@ func (p *QqPlugin) handleMedia(body []byte) {
 		return
 	}
 
+	u, err := url.Parse(rawUrl)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return
+	}
 	urlSign := shared.Md5(rawUrl)
+	if finderHost(u.Hostname()) {
+		urlSign = mediaMark(u)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.bridge.MediaIsMarked(urlSign) {
 		return
 	}
@@ -178,7 +167,7 @@ func (p *QqPlugin) handleMedia(body []byte) {
 		ContentType: "video/mp4",
 	}
 
-	if mediaType, ok := firstMedia["mediaType"].(float64); ok && mediaType == 9 {
+	if wxString(firstMedia["mediaType"]) == "9" {
 		res.Classify = "image"
 		res.Suffix = ".png"
 		res.ContentType = "image/png"
@@ -195,26 +184,19 @@ func (p *QqPlugin) handleMedia(body []byte) {
 		return
 	}
 
-	if urlToken, ok := firstMedia["urlToken"].(string); ok {
+	if urlToken, ok := firstMedia["urlToken"].(string); ok && !strings.HasSuffix(rawUrl, urlToken) {
 		res.Url += urlToken
 	}
 
-	switch size := firstMedia["fileSize"].(type) {
-	case float64:
-		res.Size = size
-	case string:
-		if value, err := strconv.ParseFloat(size, 64); err == nil {
-			res.Size = value
-		}
+	if size, err := strconv.ParseUint(wxString(firstMedia["fileSize"]), 10, 64); err == nil {
+		res.Size = float64(size)
 	}
 
 	if coverUrl, ok := firstMedia["coverUrl"].(string); ok {
 		res.CoverUrl = coverUrl
 	}
 
-	if decodeKey, ok := firstMedia["decodeKey"].(string); ok {
-		res.DecodeKey = decodeKey
-	}
+	res.DecodeKey = wxString(firstMedia["decodeKey"])
 
 	if desc, ok := result["description"].(string); ok {
 		res.Description = desc
@@ -253,20 +235,10 @@ func (p *QqPlugin) buildEmptyResponse(r *http.Request) *http.Response {
 	return resp
 }
 
-func (p *QqPlugin) replaceWxJsContent(resp *http.Response, old, new string) *http.Response {
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return resp
+func wxString(v any) string {
+	if n, ok := v.(json.Number); ok {
+		return n.String()
 	}
-	bodyString := string(body)
-	newBodyString := strings.ReplaceAll(bodyString, old, new)
-	newBodyBytes := []byte(newBodyString)
-	resp.Body = io.NopCloser(bytes.NewBuffer(newBodyBytes))
-	resp.ContentLength = int64(len(newBodyBytes))
-	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(newBodyBytes)))
-	return resp
-}
-
-func (p *QqPlugin) v() string {
-	return p.bridge.GetVersion()
+	s, _ := v.(string)
+	return s
 }

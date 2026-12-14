@@ -2,13 +2,14 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"res-downloader/core/shared"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ type ProgressCallback func(totalDownloaded float64, totalSize float64, taskID in
 type ProgressChan struct {
 	taskID int
 	bytes  int64
+	total  int64
 }
 
 type DownloadTask struct {
@@ -32,30 +34,34 @@ type DownloadTask struct {
 	rangeStart     int64
 	rangeEnd       int64
 	downloadedSize int64
-	isCompleted    bool
-	err            error
 }
 
 type FileDownloader struct {
-	Url              string
-	Referer          string
-	ProxyUrl         *url.URL
-	FileName         string
-	File             *os.File
-	totalTasks       int
-	TotalSize        int64
-	IsMultiPart      bool
-	RetryOnError     bool
-	Headers          map[string]string
-	DownloadTaskList []*DownloadTask
-	progressCallback ProgressCallback
-	ctx              context.Context
-	cancelFunc       context.CancelFunc
+	Url                                   string
+	Referer                               string
+	ProxyUrl                              *url.URL
+	FileName                              string
+	File                                  *os.File
+	totalTasks                            int
+	TotalSize                             int64
+	IsMultiPart                           bool
+	RetryOnError                          bool
+	Headers                               map[string]string
+	DownloadTaskList                      []*DownloadTask
+	progressCallback                      ProgressCallback
+	ctx                                   context.Context
+	cancelFunc                            context.CancelFunc
+	client                                *http.Client
+	probeTimeout, idleTimeout, retryDelay time.Duration
 }
 
 func NewFileDownloader(url, filename string, totalTasks int, headers map[string]string) *FileDownloader {
 	ctx, cancelFunc := context.WithCancel(context.Background())
+	if headers == nil {
+		headers = make(map[string]string)
+	}
 	return &FileDownloader{
+		probeTimeout: 8 * time.Second, idleTimeout: 30 * time.Second, retryDelay: RetryDelay,
 		Url:              url,
 		FileName:         filename,
 		totalTasks:       totalTasks,
@@ -71,8 +77,12 @@ func NewFileDownloader(url, filename string, totalTasks int, headers map[string]
 
 func (fd *FileDownloader) buildClient() *http.Client {
 	transport := &http.Transport{
-		MaxIdleConnsPerHost: 100,
-		IdleConnTimeout:     90 * time.Second,
+		DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		DisableCompression:    true,
+		MaxIdleConnsPerHost:   100,
+		IdleConnTimeout:       90 * time.Second,
 	}
 	if fd.ProxyUrl != nil {
 		transport.Proxy = http.ProxyURL(fd.ProxyUrl)
@@ -108,6 +118,9 @@ var forbiddenDownloadHeaders = map[string]struct{}{
 
 func (fd *FileDownloader) setHeaders(request *http.Request) {
 	for key, value := range fd.Headers {
+		if strings.EqualFold(key, "Range") || strings.EqualFold(key, "If-Range") || strings.EqualFold(key, "Accept-Encoding") {
+			continue
+		}
 		if globalConfig.UseHeaders == "default" {
 			lk := strings.ToLower(key)
 			if _, forbidden := forbiddenDownloadHeaders[lk]; forbidden {
@@ -116,7 +129,7 @@ func (fd *FileDownloader) setHeaders(request *http.Request) {
 			request.Header.Set(key, value)
 			continue
 		}
-		
+
 		if strings.Contains(globalConfig.UseHeaders, key) {
 			request.Header.Set(key, value)
 		}
@@ -139,7 +152,10 @@ func (fd *FileDownloader) init() error {
 		}
 	}
 
-	request, err := http.NewRequest("HEAD", fd.Url, nil)
+	fd.client = fd.buildClient()
+	ctx, cancel := context.WithTimeout(fd.ctx, fd.probeTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, "HEAD", fd.Url, nil)
 	if err != nil {
 		return fmt.Errorf("create HEAD request failed: %w", err)
 	}
@@ -153,29 +169,17 @@ func (fd *FileDownloader) init() error {
 
 	fd.setHeaders(request)
 
-	var resp *http.Response
-	for retries := 0; retries < MaxRetries; retries++ {
-		resp, err = fd.buildClient().Do(request)
-		if err == nil {
-			break
-		}
-		if retries < MaxRetries-1 {
-			time.Sleep(RetryDelay)
-			globalLogger.Warn().Msgf("HEAD request failed, retrying (%d/%d): %v", retries+1, MaxRetries, err)
+	// HEAD 只是分片探测，部分源只允许 GET。
+	fd.TotalSize = -1
+	if resp, err := fd.client.Do(request); err == nil {
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && resp.ContentLength > 0 {
+			fd.TotalSize = resp.ContentLength
+			fd.IsMultiPart = fd.totalTasks != 1 && strings.EqualFold(resp.Header.Get("Accept-Ranges"), "bytes") && fd.TotalSize >= 2*MinPartSize
 		}
 	}
-
-	if err != nil {
-		return fmt.Errorf("HEAD request failed after %d retries: %w", MaxRetries, err)
-	}
-	defer resp.Body.Close()
-
-	fd.TotalSize = resp.ContentLength
-	if fd.TotalSize <= 0 {
-		fd.IsMultiPart = false
-		fd.TotalSize = -1
-	} else if resp.Header.Get("Accept-Ranges") == "bytes" && fd.TotalSize > MinPartSize {
-		fd.IsMultiPart = true
+	if err := fd.ctx.Err(); err != nil {
+		return err
 	}
 
 	dir := filepath.Dir(fd.FileName)
@@ -183,19 +187,19 @@ func (fd *FileDownloader) init() error {
 		return fmt.Errorf("create directory failed: %w", err)
 	}
 
-	fd.FileName = shared.GetUniqueFileName(fd.FileName)
-
-	fd.File, err = os.OpenFile(fd.FileName, os.O_RDWR|os.O_CREATE, 0644)
-	if err != nil {
-		return fmt.Errorf("file open failed: %w", err)
-	}
-	if fd.TotalSize > 0 {
-		if err := fd.File.Truncate(fd.TotalSize); err != nil {
-			fd.File.Close()
-			return fmt.Errorf("file truncate failed: %w", err)
+	// 原子占用文件名，避免并发同名任务相互覆盖或误删。
+	ext := filepath.Ext(fd.FileName)
+	base := strings.TrimSuffix(fd.FileName, ext)
+	for i := 1; ; i++ {
+		if err := fd.ctx.Err(); err != nil {
+			return err
 		}
+		fd.File, err = os.OpenFile(fd.FileName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		fd.FileName = fmt.Sprintf("%s(%d)%s", base, i, ext)
 	}
-	return nil
 }
 
 func (fd *FileDownloader) createDownloadTasks() {
@@ -239,49 +243,48 @@ func (fd *FileDownloader) createDownloadTasks() {
 }
 
 func (fd *FileDownloader) startDownload() error {
+	ctx, cancel := context.WithCancelCause(fd.ctx)
+	defer cancel(nil)
 	wg := &sync.WaitGroup{}
 	progressChan := make(chan ProgressChan, len(fd.DownloadTaskList))
-	errorChan := make(chan error, len(fd.DownloadTaskList))
 
 	for _, task := range fd.DownloadTaskList {
 		wg.Add(1)
-		go fd.startDownloadTask(wg, progressChan, errorChan, task)
-	}
-
-	go func() {
-		taskProgress := make([]int64, len(fd.DownloadTaskList))
-		totalDownloaded := int64(0)
-
-		for progress := range progressChan {
-			taskProgress[progress.taskID] += progress.bytes
-			totalDownloaded += progress.bytes
-
-			if fd.progressCallback != nil {
-				taskPercentage := float64(0)
-				if task := fd.DownloadTaskList[progress.taskID]; task != nil {
-					taskSize := task.rangeEnd - task.rangeStart + 1
-					if taskSize > 0 {
-						taskPercentage = float64(taskProgress[progress.taskID]) / float64(taskSize) * 100
-					}
-				}
-				fd.progressCallback(float64(totalDownloaded), float64(fd.TotalSize), progress.taskID, taskPercentage)
+		go func(task *DownloadTask) {
+			defer wg.Done()
+			if err := fd.startDownloadTask(ctx, progressChan, task); err != nil {
+				cancel(err)
 			}
-		}
-	}()
+		}(task)
+	}
 
 	go func() {
 		wg.Wait()
 		close(progressChan)
-		close(errorChan)
 	}()
 
-	var errArr []error
-	for err := range errorChan {
-		errArr = append(errArr, err)
+	// 使用绝对进度，单流重试可回退；先排空进度再降级或发终态。
+	positions := make([]int64, len(fd.DownloadTaskList))
+	var downloaded int64
+	for p := range progressChan {
+		downloaded += p.bytes - positions[p.taskID]
+		positions[p.taskID] = p.bytes
+		if fd.progressCallback != nil && ctx.Err() == nil {
+			size := p.total
+			if fd.IsMultiPart {
+				task := fd.DownloadTaskList[p.taskID]
+				size = task.rangeEnd - task.rangeStart + 1
+			}
+			var percent float64
+			if size > 0 {
+				percent = float64(p.bytes) * 100 / float64(size)
+			}
+			fd.progressCallback(float64(downloaded), float64(p.total), p.taskID, percent)
+		}
 	}
 
-	if len(errArr) > 0 {
-		if !fd.RetryOnError && fd.IsMultiPart {
+	if err := context.Cause(ctx); err != nil {
+		if fd.ctx.Err() == nil && fd.IsMultiPart {
 			// 降级
 			fd.RetryOnError = true
 			fd.DownloadTaskList = []*DownloadTask{}
@@ -290,90 +293,104 @@ func (fd *FileDownloader) startDownload() error {
 			fd.createDownloadTasks()
 			return fd.startDownload()
 		}
-		return fmt.Errorf("download failed with %d errors: %v", len(errArr), errArr[0])
-	}
-
-	if err := fd.verifyDownload(); err != nil {
 		return err
 	}
-
+	if downloaded == 0 {
+		return errors.New("empty download")
+	}
 	return nil
 }
 
-func (fd *FileDownloader) startDownloadTask(wg *sync.WaitGroup, progressChan chan ProgressChan, errorChan chan error, task *DownloadTask) {
-	defer wg.Done()
+var errRange = errors.New("invalid range response")
 
-	for retries := 0; retries < MaxRetries; retries++ {
-		err := fd.doDownloadTask(progressChan, task)
-		if err == nil {
-			task.isCompleted = true
-			return
+func (fd *FileDownloader) startDownloadTask(ctx context.Context, progressChan chan ProgressChan, task *DownloadTask) error {
+	for attempt := 1; ; attempt++ {
+		err := fd.doDownloadTask(ctx, progressChan, task)
+		if err == nil || errors.Is(err, errRange) || attempt == MaxRetries {
+			return err
 		}
-
-		if strings.Contains(err.Error(), "cancelled") {
-			errorChan <- err
-			return
-		}
-
-		task.err = err
-		globalLogger.Warn().Msgf("Task %d failed (attempt %d/%d): %v", task.taskID, retries+1, MaxRetries, err)
-
-		if retries < MaxRetries-1 {
-			select {
-			case <-fd.ctx.Done():
-				errorChan <- fmt.Errorf("task %d cancelled during retry", task.taskID)
-				return
-			case <-time.After(RetryDelay):
-			}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(fd.retryDelay):
 		}
 	}
-
-	errorChan <- fmt.Errorf("task %d failed after %d attempts: %v", task.taskID, MaxRetries, task.err)
 }
 
-func (fd *FileDownloader) doDownloadTask(progressChan chan ProgressChan, task *DownloadTask) error {
-	select {
-	case <-fd.ctx.Done():
-		return fmt.Errorf("download cancelled")
-	default:
+func (fd *FileDownloader) doDownloadTask(parent context.Context, progressChan chan ProgressChan, task *DownloadTask) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	request, err := http.NewRequestWithContext(fd.ctx, "GET", fd.Url, nil)
+	request, err := http.NewRequestWithContext(ctx, "GET", fd.Url, nil)
 	if err != nil {
 		return fmt.Errorf("create request failed: %w", err)
 	}
 	fd.setHeaders(request)
 
+	rangeStart := task.rangeStart + task.downloadedSize
 	if fd.IsMultiPart {
-		rangeStart := task.rangeStart + task.downloadedSize
 		rangeHeader := fmt.Sprintf("bytes=%d-%d", rangeStart, task.rangeEnd)
 		request.Header.Set("Range", rangeHeader)
+	} else {
+		// GET 从头重传，不得把新响应追加到旧的半截文件。
+		task.downloadedSize = 0
+		if err := fd.File.Truncate(0); err != nil {
+			return err
+		}
 	}
 
-	client := fd.buildClient()
-	resp, err := client.Do(request)
+	// 每次收到数据都延长空闲期限，不限制大文件的总下载时间。
+	timer := time.AfterFunc(fd.idleTimeout, func() { cancel(context.DeadlineExceeded) })
+	defer timer.Stop()
+	resp, err := fd.client.Do(request)
 	if err != nil {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return fmt.Errorf("send request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	timer.Reset(fd.idleTimeout)
 
-	if fd.IsMultiPart && resp.StatusCode != http.StatusPartialContent {
-		return fmt.Errorf("server does not support range requests, status: %d", resp.StatusCode)
-	} else if !fd.IsMultiPart && resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+	total := fd.TotalSize
+	expected := total
+	if fd.IsMultiPart {
+		expected = task.rangeEnd - task.rangeStart + 1
+		want := fmt.Sprintf("bytes %d-%d/%d", rangeStart, task.rangeEnd, total)
+		if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Range") != want {
+			return errRange
+		}
+	} else {
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		}
+		if resp.ContentLength == 0 {
+			return errors.New("empty download")
+		}
+		if resp.ContentLength > 0 {
+			total = resp.ContentLength
+			expected = total
+		}
 	}
 
 	buf := make([]byte, 32*1024)
 	for {
-		select {
-		case <-fd.ctx.Done():
-			return fmt.Errorf("download cancelled")
-		default:
-		}
-
 		n, err := resp.Body.Read(buf)
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		if n > 0 {
+			timer.Reset(fd.idleTimeout)
 			writeSize := int64(n)
+			if expected >= 0 && task.downloadedSize+writeSize > expected {
+				return errors.New("oversized response")
+			}
 			offset := task.rangeStart + task.downloadedSize
 			_, writeErr := fd.File.WriteAt(buf[:writeSize], offset)
 			if writeErr != nil {
@@ -381,15 +398,17 @@ func (fd *FileDownloader) doDownloadTask(progressChan chan ProgressChan, task *D
 			}
 
 			task.downloadedSize += writeSize
-			progressChan <- ProgressChan{taskID: task.taskID, bytes: writeSize}
-
-			if fd.TotalSize > 0 && task.rangeStart+task.downloadedSize-1 >= task.rangeEnd {
+			progressChan <- ProgressChan{taskID: task.taskID, bytes: task.downloadedSize, total: total}
+			if fd.IsMultiPart && task.downloadedSize == expected {
 				return nil
 			}
 		}
 
 		if err != nil {
 			if err == io.EOF {
+				if expected >= 0 && task.downloadedSize != expected {
+					return io.ErrUnexpectedEOF
+				}
 				return nil
 			}
 			return fmt.Errorf("read response failed: %w", err)
@@ -397,24 +416,12 @@ func (fd *FileDownloader) doDownloadTask(progressChan chan ProgressChan, task *D
 	}
 }
 
-func (fd *FileDownloader) verifyDownload() error {
-	for _, task := range fd.DownloadTaskList {
-		if !task.isCompleted {
-			return fmt.Errorf("task %d not completed", task.taskID)
-		}
-	}
-
-	if fd.TotalSize > 0 {
-		_, err := fd.File.Stat()
-		if err != nil {
-			return fmt.Errorf("get file info failed: %w", err)
-		}
-	}
-
-	return nil
-}
-
 func (fd *FileDownloader) Start() error {
+	defer func() {
+		if fd.client != nil {
+			fd.client.CloseIdleConnections()
+		}
+	}()
 	if err := fd.init(); err != nil {
 		return err
 	}
@@ -422,8 +429,14 @@ func (fd *FileDownloader) Start() error {
 
 	err := fd.startDownload()
 
-	if fd.File != nil {
-		fd.File.Close()
+	if closeErr := fd.File.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = fd.ctx.Err()
+	}
+	if err != nil {
+		_ = os.Remove(fd.FileName)
 	}
 
 	return err
@@ -432,13 +445,5 @@ func (fd *FileDownloader) Start() error {
 func (fd *FileDownloader) Cancel() {
 	if fd.cancelFunc != nil {
 		fd.cancelFunc()
-	}
-
-	if fd.File != nil {
-		fd.File.Close()
-	}
-
-	if fd.FileName != "" {
-		_ = os.Remove(fd.FileName)
 	}
 }

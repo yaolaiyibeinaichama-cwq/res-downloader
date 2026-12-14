@@ -49,6 +49,9 @@ func (p *DefaultPlugin) OnResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *
 	}
 
 	urlSign := shared.Md5(rawUrl)
+	if classify == "video" && finderHost(resp.Request.URL.Hostname()) {
+		urlSign = mediaMark(resp.Request.URL)
+	}
 	if ok := p.bridge.MediaIsMarked(urlSign); !ok && (isAll || isClassify) {
 		value, _ := strconv.ParseFloat(resp.Header.Get("content-length"), 64)
 		id, err := gonanoid.New()

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type WxFileDecodeResult struct {
@@ -22,10 +23,12 @@ type WxFileDecodeResult struct {
 }
 
 type Resource struct {
-	mediaMark  sync.Map
-	tasks      sync.Map
-	resType    map[string]bool
-	resTypeMux sync.RWMutex
+	mediaMark    sync.Map
+	tasks        map[string]*resourceDownload
+	tasksMu      sync.Mutex
+	emitProgress func(shared.MediaInfo, string, string)
+	resType      map[string]bool
+	resTypeMux   sync.RWMutex
 }
 
 func initResource() *Resource {
@@ -88,96 +91,147 @@ func (r *Resource) delete(sign string) {
 	r.mediaMark.Delete(sign)
 }
 
-func (r *Resource) cancel(id string) error {
-	if d, ok := r.tasks.Load(id); ok {
-		d.(*FileDownloader).Cancel()
-		r.tasks.Delete(id) // 可选：取消后清理
-		return nil
-	}
-	return errors.New("task not found")
+type resourceDownload struct {
+	*FileDownloader
+	done chan struct{}
 }
 
-func (r *Resource) download(mediaInfo shared.MediaInfo, decodeStr string) {
-	if globalConfig.SaveDirectory == "" {
-		return
+func (r *Resource) cancel(id string) error {
+	r.tasksMu.Lock()
+	d := r.tasks[id]
+	if d == nil {
+		r.tasksMu.Unlock()
+		return errors.New("task not found")
 	}
-	go func(mediaInfo shared.MediaInfo) {
-		rawUrl := mediaInfo.Url
-		fileName := shared.Md5(rawUrl)
+	d.Cancel()
+	r.tasksMu.Unlock()
+	<-d.done
+	return nil
+}
 
-		if v := shared.GetFileNameFromURL(rawUrl); v != "" {
-			fileName = v
+func (r *Resource) download(mediaInfo shared.MediaInfo, decodeStr string) error {
+	if globalConfig.SaveDirectory == "" {
+		return errors.New("missing save directory")
+	}
+	if mediaInfo.Id == "" {
+		return errors.New("missing download id")
+	}
+	parsed, err := url.Parse(mediaInfo.Url)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return errors.New("invalid download URL")
+	}
+	rawUrl := mediaInfo.Url
+	fileName := shared.Md5(rawUrl)
+
+	if v := shared.GetFileNameFromURL(rawUrl); v != "" {
+		fileName = v
+	}
+
+	if mediaInfo.Description != "" {
+		fileName = regexp.MustCompile(`[^\w\p{Han}]`).ReplaceAllString(mediaInfo.Description, "")
+		fileLen := globalConfig.FilenameLen
+		if fileLen <= 0 {
+			fileLen = 10
 		}
 
-		if mediaInfo.Description != "" {
-			fileName = regexp.MustCompile(`[^\w\p{Han}]`).ReplaceAllString(mediaInfo.Description, "")
-			fileLen := globalConfig.FilenameLen
-			if fileLen <= 0 {
-				fileLen = 10
+		runes := []rune(fileName)
+		if len(runes) > fileLen {
+			fileName = string(runes[:fileLen])
+		}
+	}
+
+	if globalConfig.FilenameTime {
+		mediaInfo.SavePath = filepath.Join(globalConfig.SaveDirectory, fileName+"_"+shared.GetCurrentDateTimeFormatted())
+	} else {
+		mediaInfo.SavePath = filepath.Join(globalConfig.SaveDirectory, fileName)
+	}
+
+	if !strings.HasSuffix(mediaInfo.SavePath, mediaInfo.Suffix) {
+		mediaInfo.SavePath = mediaInfo.SavePath + mediaInfo.Suffix
+	}
+
+	if strings.Contains(rawUrl, "qq.com") {
+		if globalConfig.Quality == 1 &&
+			strings.Contains(rawUrl, "encfilekey=") &&
+			strings.Contains(rawUrl, "token=") {
+			queryParams := parsed.Query()
+			if queryParams.Has("encfilekey") && queryParams.Has("token") {
+				parsed.RawQuery = url.Values{"encfilekey": {queryParams.Get("encfilekey")}, "token": {queryParams.Get("token")}}.Encode()
+				rawUrl = parsed.String()
 			}
-
-			runes := []rune(fileName)
-			if len(runes) > fileLen {
-				fileName = string(runes[:fileLen])
+		} else if globalConfig.Quality > 1 && globalConfig.Quality <= 4 && mediaInfo.OtherData["wx_file_formats"] != "" {
+			format := strings.Split(mediaInfo.OtherData["wx_file_formats"], "#")
+			qualityMap := []string{
+				format[0],
+				format[len(format)/2],
+				format[len(format)-1],
 			}
+			rawUrl += "&X-snsvideoflag=" + qualityMap[globalConfig.Quality-2]
 		}
+	}
 
-		if globalConfig.FilenameTime {
-			mediaInfo.SavePath = filepath.Join(globalConfig.SaveDirectory, fileName+"_"+shared.GetCurrentDateTimeFormatted())
-		} else {
-			mediaInfo.SavePath = filepath.Join(globalConfig.SaveDirectory, fileName)
-		}
+	headers, _ := r.parseHeaders(mediaInfo)
 
-		if !strings.HasSuffix(mediaInfo.SavePath, mediaInfo.Suffix) {
-			mediaInfo.SavePath = mediaInfo.SavePath + mediaInfo.Suffix
-		}
+	downloader := NewFileDownloader(rawUrl, mediaInfo.SavePath, globalConfig.TaskNumber, headers)
+	d := &resourceDownload{downloader, make(chan struct{})}
+	r.tasksMu.Lock()
+	defer r.tasksMu.Unlock()
+	if r.tasks == nil {
+		r.tasks = make(map[string]*resourceDownload)
+	}
+	if r.tasks[mediaInfo.Id] != nil {
+		downloader.Cancel()
+		return errors.New("download already running")
+	}
+	r.tasks[mediaInfo.Id] = d
+	go r.runDownload(d, mediaInfo, decodeStr)
+	return nil
+}
 
-		if strings.Contains(rawUrl, "qq.com") {
-			if globalConfig.Quality == 1 &&
-				strings.Contains(rawUrl, "encfilekey=") &&
-				strings.Contains(rawUrl, "token=") {
-				parseUrl, err := url.Parse(rawUrl)
-				queryParams := parseUrl.Query()
-				if err == nil && queryParams.Has("encfilekey") && queryParams.Has("token") {
-					rawUrl = parseUrl.Scheme + "://" + parseUrl.Host + "/" + parseUrl.Path +
-						"?encfilekey=" + queryParams.Get("encfilekey") +
-						"&token=" + queryParams.Get("token")
-				}
-			} else if globalConfig.Quality > 1 && mediaInfo.OtherData["wx_file_formats"] != "" {
-				format := strings.Split(mediaInfo.OtherData["wx_file_formats"], "#")
-				qualityMap := []string{
-					format[0],
-					format[len(format)/2],
-					format[len(format)-1],
-				}
-				rawUrl += "&X-snsvideoflag=" + qualityMap[globalConfig.Quality-2]
-			}
-		}
-
-		headers, _ := r.parseHeaders(mediaInfo)
-
-		downloader := NewFileDownloader(rawUrl, mediaInfo.SavePath, globalConfig.TaskNumber, headers)
-		downloader.progressCallback = func(totalDownloaded, totalSize float64, taskID int, taskProgress float64) {
-			r.progressEventsEmit(mediaInfo, strconv.Itoa(int(totalDownloaded*100/totalSize))+"%", shared.DownloadStatusRunning)
-		}
-		r.tasks.Store(mediaInfo.Id, downloader)
-		err := downloader.Start()
-		mediaInfo.SavePath = downloader.FileName
-		if err != nil {
-			if !strings.Contains(err.Error(), "cancelled") {
-				r.progressEventsEmit(mediaInfo, err.Error())
-			}
+func (r *Resource) runDownload(d *resourceDownload, mediaInfo shared.MediaInfo, decodeStr string) {
+	downloader := d.FileDownloader
+	var last time.Time
+	downloader.progressCallback = func(totalDownloaded, totalSize float64, taskID int, taskProgress float64) {
+		if time.Since(last) < 150*time.Millisecond {
 			return
 		}
-		if decodeStr != "" {
-			r.progressEventsEmit(mediaInfo, "decrypting in progress", shared.DownloadStatusRunning)
-			if err := r.decodeWxFile(mediaInfo.SavePath, decodeStr); err != nil {
-				r.progressEventsEmit(mediaInfo, "decryption error: "+err.Error())
-				return
-			}
+		last = time.Now()
+		message := fmt.Sprintf("%.0f B", totalDownloaded)
+		if totalSize > 0 {
+			message = strconv.Itoa(int(totalDownloaded*100/totalSize)) + "%"
 		}
-		r.progressEventsEmit(mediaInfo, "complete", shared.DownloadStatusDone)
-	}(mediaInfo)
+		r.progressEventsEmit(mediaInfo, message, shared.DownloadStatusRunning)
+	}
+	r.progressEventsEmit(mediaInfo, "0%", shared.DownloadStatusRunning)
+	err := downloader.Start()
+	mediaInfo.SavePath = downloader.FileName
+	if err == nil && decodeStr != "" && downloader.ctx.Err() == nil {
+		r.progressEventsEmit(mediaInfo, "decrypting in progress", shared.DownloadStatusRunning)
+		if decodeErr := r.decodeWxFile(mediaInfo.SavePath, decodeStr); decodeErr != nil {
+			err = fmt.Errorf("decryption error: %w", decodeErr)
+			_ = os.Remove(mediaInfo.SavePath)
+		}
+	}
+	// 终态与同 ID 的下一次注册串行，旧任务不会再发进度。
+	r.tasksMu.Lock()
+	defer r.tasksMu.Unlock()
+	defer close(d.done)
+	defer downloader.Cancel()
+	delete(r.tasks, mediaInfo.Id)
+	if downloader.ctx.Err() != nil {
+		if err == nil {
+			_ = os.Remove(mediaInfo.SavePath)
+		}
+		mediaInfo.SavePath = ""
+		r.progressEventsEmit(mediaInfo, "cancelled", shared.DownloadStatusReady)
+		return
+	}
+	if err != nil {
+		mediaInfo.SavePath = ""
+		r.progressEventsEmit(mediaInfo, err.Error())
+		return
+	}
+	r.progressEventsEmit(mediaInfo, "complete", shared.DownloadStatusDone)
 }
 
 func (r *Resource) parseHeaders(mediaInfo shared.MediaInfo) (map[string]string, error) {
@@ -235,6 +289,10 @@ func (r *Resource) progressEventsEmit(mediaInfo shared.MediaInfo, args ...string
 		Status = args[1]
 	}
 
+	if r.emitProgress != nil {
+		r.emitProgress(mediaInfo, Message, Status)
+		return
+	}
 	httpServerOnce.send("downloadProgress", map[string]interface{}{
 		"Id":       mediaInfo.Id,
 		"Status":   Status,
